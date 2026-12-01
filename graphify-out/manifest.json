@@ -96,8 +96,8 @@
     "semantic_hash": ""
   },
   "alpha_trading_bot/core/stop_loss_manager.py": {
-    "mtime": 1796111344.131325,
-    "seen": 1796112270.2825558,
+    "mtime": 1796113723.7437177,
+    "seen": 1796120217.544087,
     "ast_hash": "399429e959c4c94bebaf8378514848cc",
     "semantic_hash": ""
   },
@@ -168,8 +168,8 @@
     "semantic_hash": ""
   },
   "alpha_trading_bot/core/bot.py": {
-    "mtime": 1796112248.231021,
-    "seen": 1796112270.282539,
+    "mtime": 1796113723.7434075,
+    "seen": 1796120217.544068,
     "ast_hash": "ff4d540b4d330e41cc21e9275790e34a",
     "semantic_hash": ""
   },
@@ -1751,12 +1751,6 @@
     "ast_hash": "5fa91716844300b6bda9eeb1a9ec32f1",
     "semantic_hash": ""
   },
-  ".pi/dream/2026-12-01-log-loss-opportunity-analysis/test_draft.py": {
-    "mtime": 1796111643.4067454,
-    "seen": 1796112270.282482,
-    "ast_hash": "f99febd172845237f23724a829dc0c01",
-    "semantic_hash": ""
-  },
   "alpha_trading_bot/utils/trend_replay.py": {
     "mtime": 1795613152.7556384,
     "seen": 1796112270.282578,
@@ -1824,8 +1818,8 @@
     "semantic_hash": ""
   },
   "tests/unit/test_2026_12_01_dream_log_observability.py": {
-    "mtime": 1796112247.943601,
-    "seen": 1796112270.2825978,
+    "mtime": 1796113723.7563171,
+    "seen": 1796120217.5441349,
     "ast_hash": "37b9272b01ecc319410613da2531a592",
     "semantic_hash": ""
   },
@@ -1917,120 +1911,6 @@
     "mtime": 1777004342.7507973,
     "seen": 1796112270.282685,
     "ast_hash": "3a49088e553de84e79ead22267091988",
-    "semantic_hash": ""
-  },
-  ".pi/agents/code-reviewer.md": {
-    "mtime": 1796097525.1550481,
-    "seen": 1796112270.282686,
-    "ast_hash": "df6f9b3330894289b5393d233f6da17e",
-    "semantic_hash": ""
-  },
-  ".pi/agents/dream-runner.md": {
-    "mtime": 1796097525.2083025,
-    "seen": 1796112270.282687,
-    "ast_hash": "c475721b14c615b2824231dddd2e4f23",
-    "semantic_hash": ""
-  },
-  ".pi/agents/log-diagnoser.md": {
-    "mtime": 1796097525.1634684,
-    "seen": 1796112270.282688,
-    "ast_hash": "8142b9f75b3830cd2f43fd29d4a38daf",
-    "semantic_hash": ""
-  },
-  ".pi/agents/performance-checker.md": {
-    "mtime": 1796097525.1712286,
-    "seen": 1796112270.282688,
-    "ast_hash": "9845900ff66968852edf448a4996c24a",
-    "semantic_hash": ""
-  },
-  ".pi/agents/prd-analyzer.md": {
-    "mtime": 1796097525.1773431,
-    "seen": 1796112270.282689,
-    "ast_hash": "55a557eecc873fecd96b492e6e930524",
-    "semantic_hash": ""
-  },
-  ".pi/agents/refactor.md": {
-    "mtime": 1796097525.183357,
-    "seen": 1796112270.28269,
-    "ast_hash": "26939637288f061c373133019bba76fa",
-    "semantic_hash": ""
-  },
-  ".pi/agents/review.md": {
-    "mtime": 1796097525.1892986,
-    "seen": 1796112270.282691,
-    "ast_hash": "386ab26e25e1263ce447d1717f9920d9",
-    "semantic_hash": ""
-  },
-  ".pi/agents/security-reviewer.md": {
-    "mtime": 1796097525.194252,
-    "seen": 1796112270.282691,
-    "ast_hash": "f810bf975678dffc2ac5d9ac4c4adb8f",
-    "semantic_hash": ""
-  },
-  ".pi/agents/test-case-writer.md": {
-    "mtime": 1796097525.199057,
-    "seen": 1796112270.2826922,
-    "ast_hash": "c91347f4f7e1feff8da73ecb8f3d9933",
-    "semantic_hash": ""
-  },
-  ".pi/agents/test-writer.md": {
-    "mtime": 1796097525.2035706,
-    "seen": 1796112270.2826931,
-    "ast_hash": "8de50dc006b6ca31cfeae49952e91c8e",
-    "semantic_hash": ""
-  },
-  ".pi/dream/2026-12-01-log-loss-opportunity-analysis/change-summary.md": {
-    "mtime": 1796111355.8842225,
-    "seen": 1796112270.2826939,
-    "ast_hash": "259f71a580aaf22c4ff5a2330e2504d7",
-    "semantic_hash": ""
-  },
-  ".pi/dream/2026-12-01-log-loss-opportunity-analysis/code-review.md": {
-    "mtime": 1796112160.9586468,
-    "seen": 1796112270.2826939,
-    "ast_hash": "6b31f56c1e409ad1f1f2a69fdbf20e88",
-    "semantic_hash": ""
-  },
-  ".pi/dream/2026-12-01-log-loss-opportunity-analysis/log-analysis.md": {
-    "mtime": 1796111088.433442,
-    "seen": 1796112270.2826948,
-    "ast_hash": "8fbf34c8339ee45df9efc4465d40e264",
-    "semantic_hash": ""
-  },
-  ".pi/dream/2026-12-01-log-loss-opportunity-analysis/performance-review.md": {
-    "mtime": 1796112001.7988114,
-    "seen": 1796112270.282696,
-    "ast_hash": "e42ad6e3b4d9c468a30a6a31a0f604ed",
-    "semantic_hash": ""
-  },
-  ".pi/dream/2026-12-01-log-loss-opportunity-analysis/plan.md": {
-    "mtime": 1796111270.9004846,
-    "seen": 1796112270.282697,
-    "ast_hash": "1785244a505ab2016cdded1a5c0a86d4",
-    "semantic_hash": ""
-  },
-  ".pi/dream/2026-12-01-log-loss-opportunity-analysis/security-review.md": {
-    "mtime": 1796111970.945623,
-    "seen": 1796112270.282697,
-    "ast_hash": "90a2257ec8acf4a0d33e3d89bf891e0b",
-    "semantic_hash": ""
-  },
-  ".pi/dream/2026-12-01-log-loss-opportunity-analysis/task-card.md": {
-    "mtime": 1796110660.1943917,
-    "seen": 1796112270.282698,
-    "ast_hash": "c3bbf620ee9d331ed51b804152a491f7",
-    "semantic_hash": ""
-  },
-  ".pi/dream/2026-12-01-log-loss-opportunity-analysis/test-plan.md": {
-    "mtime": 1796111580.3329656,
-    "seen": 1796112270.282699,
-    "ast_hash": "826b0754e21c008ea19c3d3d8906d0f2",
-    "semantic_hash": ""
-  },
-  ".pi/dream/2026-12-01-log-loss-opportunity-analysis/test-result.md": {
-    "mtime": 1796111784.5728278,
-    "seen": 1796112270.282699,
-    "ast_hash": "7559b87df8950b5ead2ccbe8b891a38b",
     "semantic_hash": ""
   },
   ".pre-commit-config.yaml": {
