@@ -39,7 +39,8 @@ class StopLossManager:
                 if algo_id:
                     stop_price = info.get("slTriggerPx") or info.get("stopLossPrice")
                     if stop_price:
-                        logger.info(
+                        # 2026-12-01 日志卫生 (C3): 持仓期每周期重复 (~113次/5日), 降 DEBUG
+                        logger.debug(
                             f"[止损查询] 找到现有止损单(algo): {algo_id}, 止损价={stop_price}"
                         )
                         return str(algo_id)
@@ -63,7 +64,8 @@ class StopLossManager:
                 if is_stop_order:
                     stop_order_id = info.get("algoId") or order.get("id")
                     if stop_order_id:
-                        logger.info(
+                        # 2026-12-01 日志卫生 (C3): 同上, 降 DEBUG
+                        logger.debug(
                             f"[止损查询] 找到现有止损单: {stop_order_id} (type={order_type})"
                         )
                         return str(stop_order_id)

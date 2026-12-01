@@ -950,7 +950,10 @@ class TradingBot:
                 await self._update_stop_loss(current_price, atr_percent=atr_percent)
                 return ExecutionResult("update_stop")
             logger.info("[信号执行] HOLD信号 + 无持仓 -> 不操作")
-            logger.info(
+            # 2026-12-01 日志卫生 (C3): 该样板文本 5 日 604 次, 降 DEBUG。
+            # 排查"错过机会"时开 DEBUG 日志即可恢复 (门禁拦截/近失等关键
+            # INFO/审计日志均保留)。
+            logger.debug(
                 "[机会评估] 当前为HOLD信号，系统持续监控中。如需更多交易机会，可考虑: "
                 "1)提高DAILY_OPEN_LIMIT 2)检查超卖抄底/高潮做空独立通道是否被冷却/"
                 "每日上限拦截 3)复核MIN_CONFIDENCE_OPEN门禁与[机会审计]gap"
@@ -1167,6 +1170,7 @@ class TradingBot:
         """
         symbol = self.config.exchange.symbol
         ord_types = ["conditional", "trigger", "move_order_stop"]
+        found_states: List[str] = []
         try:
             for algo_id, kind in (
                 (stop_order_id, "止损单"),
@@ -1186,6 +1190,8 @@ class TradingBot:
                     info = order.get("info") or {}
                     # 用 OKX 原始状态: effective=生效中, filled=已触发成交
                     raw_state = str(info.get("state") or "").lower()
+                    if raw_state:
+                        found_states.append(f"{kind}={raw_state}")
                     if raw_state != "filled":
                         continue
                     try:
@@ -1211,7 +1217,23 @@ class TradingBot:
                         avg_px or trigger_px,
                     )
         except Exception as e:
-            logger.debug("[保护单归因] 查询算法单历史失败 (best-effort): %s", e)
+            # 2026-12-01 日志分析 (C1): 查询失败原因升为 INFO, 否则精确 PnL
+            # 路径静默失效, 下游只能拿启发式"推断值"且无法追溯原因。
+            # 频率极低 (仅交易所侧保护单平仓的对账周期触发)。
+            logger.info("[保护单归因] 查询算法单历史失败 → 回退启发式归因: %s", e)
+            return None
+        if not found_states:
+            logger.info(
+                "[保护单归因] 未查到交易所算法单状态 (止损单=%s, 止盈单=%s, "
+                "TEST_MODE 或接口未返回) → 回退启发式归因",
+                stop_order_id or "无",
+                tp_order_id or "无",
+            )
+        else:
+            logger.info(
+                "[保护单归因] 交易所算法单状态无 filled 记录 (%s) → 回退启发式归因",
+                ", ".join(found_states),
+            )
         return None
 
     async def _log_protection_order_fill(self, current_price: float) -> None:
@@ -1260,6 +1282,12 @@ class TradingBot:
 
             attribution = "未知保护单"
             pnl_hint = ""
+            # 2026-12-01 日志分析 (C1): 显式标注该归因为推断值 (真实 filled
+            # 状态未确认), 供 PnL 台账区分精确值与推断值口径。
+            logger.info(
+                "[保护单归因] 交易所 filled 状态未确认 → 使用启发式归因 "
+                "(PnL 为推断值, 精确口径需交易所成交明细)"
+            )
             if side == "long":
                 if last_tp > 0 and current_price >= last_tp * 0.999:
                     attribution = f"止盈单 (触发价 {last_tp:.1f})"
@@ -1317,6 +1345,26 @@ class TradingBot:
 
         rsi = market_data.get("technical", {}).get("rsi", 50.0)
         if rsi > cfg.oversold_buy_rsi_max:
+            # 2026-12-01 日志分析 (C2) 近失审计: 12-01 04:31 五日最低点
+            # 57960.7 处 RSI=20.02 仅超阈值 20.0 以 0.02 之差静默错过。
+            # RSI 略超阈值且价格位于 24h 低点区时输出 1 行 INFO 供事后归因;
+            # 纯可观测性改动, 不改变任何判定与返回值。
+            low_24h_early = market_data.get("low", 0)
+            if (
+                rsi <= cfg.oversold_buy_rsi_max + 2.0
+                and low_24h_early
+                and low_24h_early > 0
+                and current_price <= low_24h_early * (1 + cfg.oversold_buy_near_low_pct)
+            ):
+                logger.info(
+                    "[超卖抄底] 近失: RSI=%.2f 超阈值 %.1f (差 %.2f), "
+                    "价格 %.1f 位于 24h 低点 %.1f 区内 → 未触发",
+                    rsi,
+                    cfg.oversold_buy_rsi_max,
+                    rsi - cfg.oversold_buy_rsi_max,
+                    current_price,
+                    low_24h_early,
+                )
             return None
 
         low_24h = market_data.get("low", 0)
