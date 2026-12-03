@@ -198,6 +198,17 @@ class TradingConfig:
     climax_short_near_high_pct: float = 0.02  # 价格 ≥ 24h高点×(1-2%)
     climax_short_position_factor: float = 0.5  # 半仓
     climax_short_daily_limit: int = 1  # 每日最多触发次数
+    # 2026-12-03 P1 修复 (12-01 11:46 误判): HTF 对齐 + 最小止损距离。
+    # HTF(4h) 上涨趋势中禁止开空 (趋势通道已有该检查, 高潮通道此前没有);
+    # R/R 计算器止损 = 摆动高点+0.5×ATR, 可能仅距入场 0.51% → 必被扫损,
+    # 小于 min_stop_pct 时放弃本轮 (下周期可再评估)。
+    climax_short_require_htf: bool = True
+    climax_short_min_stop_pct: float = 0.008
+    # 2026-12-03 P2 修复 (日志滑点/手续费分析): 实盘开仓改用 postOnly 限价单。
+    # 多=价×(1+spread), 空=价×(1-spread); 价格已穿越点差时交易所拒单
+    # (本周期放弃, 下周期再评估), 成交时只付 maker 费 + 零滑点。
+    use_post_only_entry: bool = True
+    entry_spread_pct: float = 0.0005
     # ---- 趋势跟踪独立通道 (2026-11-25 / 模块 0) ----
     # SMA10/20 1h 趋势方向 + 24h 涨跌幅 ±2% + RSI 排除 → 趋势方向半仓开仓。
     # 回放依据: 11-13→11-25 真实数据 7 笔 +6.34R (修正后基线), 命中目标场景
@@ -392,8 +403,16 @@ class TradingConfig:
             )
         if self.climax_short_daily_limit < 0:
             errors.append(
-                f"climax_short_daily_limit ({self.climax_short_daily_limit}) "
-                "不能为负数"
+                f"climax_short_daily_limit ({self.climax_short_daily_limit}) 不能为负"
+            )
+        if not 0 < self.climax_short_min_stop_pct <= 0.05:
+            errors.append(
+                f"climax_short_min_stop_pct ({self.climax_short_min_stop_pct}) "
+                "不在有效范围 (0-0.05]"
+            )
+        if not 0 < self.entry_spread_pct <= 0.005:
+            errors.append(
+                f"entry_spread_pct ({self.entry_spread_pct}) 不在有效范围 (0-0.005]"
             )
         if not 0 < self.trend_follow_change_pct <= 50:
             errors.append(
@@ -935,6 +954,16 @@ class Config:
                 climax_short_daily_limit=int(
                     os.getenv("CLIMAX_SHORT_DAILY_LIMIT", "1")
                 ),
+                climax_short_require_htf=os.getenv(
+                    "CLIMAX_SHORT_REQUIRE_HTF", "true"
+                ).lower()
+                == "true",
+                climax_short_min_stop_pct=float(
+                    os.getenv("CLIMAX_SHORT_MIN_STOP_PCT", "0.008")
+                ),
+                use_post_only_entry=os.getenv("USE_POST_ONLY_ENTRY", "true").lower()
+                == "true",
+                entry_spread_pct=float(os.getenv("ENTRY_SPREAD_PCT", "0.0005")),
                 trend_follow_enabled=os.getenv("TREND_FOLLOW_ENABLED", "true").lower()
                 == "true",
                 trend_follow_change_pct=float(

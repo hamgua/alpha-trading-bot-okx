@@ -94,6 +94,11 @@ class TradingBot:
         self._first_cycle_after_startup = True
         # 2026-11-24 机会审计: AI 连续零方向信号计数 (每周期 +1, 出方向信号清零)
         self._no_direction_streak = 0
+        # 2026-12-03 ⑦ 稳定性: AI 连续失败计数 (连续 ≥2 周期失败时降级为
+        # 仅独立通道决策, 此前异常直接 return 导致规则通道也被跳过)
+        self._ai_failure_streak = 0
+        # 2026-12-03 ⑦ 日志卫生: 每周期重复跳过日志限频计数器
+        self._skip_log_counters: Dict[str, int] = {}
 
     @property
     def exchange(self):
@@ -359,6 +364,10 @@ class TradingBot:
                 # 是哪张单触发的。此处按 当前价 vs 止损/止盈价 做 best-effort
                 # 归因, 明确盈亏路径 (仅审计日志, 不改状态)。
                 await self._log_protection_order_fill(current_price)
+                # 2026-12-03 P1 修复: 从交易所成交账单 (/trade/bills) 记录
+                # 真实 PnL (realizedPnl+fee), 补上对账平仓路径缺失的
+                # record_trade(close) —— 此前台账只有启发式"推断值"。
+                await self._record_realized_pnl_from_bills()
                 logger.warning(
                     "[持仓对账] API返回无持仓，但本地PositionManager仍有持仓状态，"
                     f"清理本地缓存。本地持仓: "
@@ -425,7 +434,36 @@ class TradingBot:
             logger.info(f"[AI信号] 原始信号: {signal}")
             # 2026-11-26 P2-10: 更新信号连续确认计数 (同向 +1, 换向重置)
             self._update_signal_streak(signal)
-
+            # 2026-12-03 ⑦: 成功获取则清零失败计数
+            self._ai_failure_streak = 0
+        except Exception as e:
+            # 2026-12-03 ⑦ 稳定性修复: AI 失败降级。
+            # 旧行为: 异常直接 return, 独立通道 (超卖抄底/高潮做空/趋势跟踪)
+            # 也被跳过, AI 服务故障期间机器人零决策输出 (12-01 三次 qwen38
+            # 超时共耗 ~4 分钟即暴露此问题)。
+            # 新行为: 连续 <2 次失败保持旧行为 (跳过本周期);
+            # 连续 ≥2 周期失败 → 本周期降级为仅独立通道 (纯规则) 决策,
+            # 交易所侧保护单仍持有仓位安全。
+            self._ai_failure_streak += 1
+            await self._record_decision(
+                market_data, None, ExecutionResult("ai_unavailable", str(e))
+            )
+            if self._ai_failure_streak < 2:
+                logger.error(
+                    "[交易周期] AI信号获取失败 (连续第 %d 次, 跳过本周期): %s",
+                    self._ai_failure_streak,
+                    e,
+                )
+                logger.info("交易周期完成")
+                logger.info("=" * 60)
+                return
+            logger.warning(
+                "[交易周期] AI 连续 %d 个周期失败 → 降级: 本周期仅独立通道 "
+                "(超卖抄底/高潮做空/趋势跟踪) 决策",
+                self._ai_failure_streak,
+            )
+            signal = None
+        try:
             # 执行层置信度门禁（P0-1）：取最终置信度（0-1），解析失败→None（门禁不生效）
             final_conf_raw = market_data.get("final_confidence")
             try:
@@ -708,6 +746,11 @@ class TradingBot:
         trend_direction: 1h 趋势方向 (up/down/neutral, P0-2 反手保护技术反转判定)。
         signal_streak: 同向信号连续周期数 (P2-10 信号连续确认, 1=无确认要求)。
         """
+        # 2026-12-03 ⑦: AI 不可用降级模式下 signal 为 None → 执行层不操作,
+        # 返回 "none" 使独立通道 (超卖抄底/高潮做空/趋势跟踪) 照常评估。
+        if not signal:
+            logger.info("[信号执行] AI 不可用 (降级模式) → 执行层不操作")
+            return ExecutionResult("none", "ai_unavailable")
         logger.info(
             f"[信号执行] 开始处理信号: {signal}, 当前价格: {current_price}, "
             f"持仓状态: {'有持仓' if has_position else '无持仓'}"
@@ -1153,6 +1196,22 @@ class TradingBot:
         trend = calculate_trend(htf_closes)
         return {"up": "up", "down": "down"}.get(trend.get("direction", ""), "sideways")
 
+    def _throttled_skip_log(
+        self, key: str, every_cycles: int, msg: str, *args: Any
+    ) -> None:
+        """每周期重复的跳过日志限频 (2026-12-03 ⑦ 日志卫生)。
+
+        同一 key 每 every_cycles 个调用周期最多输出 1 条, 其余降级 DEBUG。
+        2 天日志中 [趋势跟踪] 跳过 ×65 / [高潮做空] 今日已触发 ×41 为
+        纯噪音, 淹没有效信息。
+        """
+        n = self._skip_log_counters.get(key, 0) + 1
+        self._skip_log_counters[key] = n
+        if n % every_cycles == 1:
+            logger.info(msg, *args)
+        else:
+            logger.debug(msg, *args)
+
     async def _query_protection_fill_attribution(
         self,
         stop_order_id: Optional[str],
@@ -1222,6 +1281,53 @@ class TradingBot:
             # 频率极低 (仅交易所侧保护单平仓的对账周期触发)。
             logger.info("[保护单归因] 查询算法单历史失败 → 回退启发式归因: %s", e)
             return None
+
+        # 2026-12-03 P1 修复 (12-02 00:28 归因盲区): 追踪的止损/止盈单 ID
+        # 无 filled 记录时 (如棘轮/追踪止损重建止损单, 触发的是新 ID;
+        # 或交易所状态同步滞后旧 ID 仍显示 effective), 回退全量扫描
+        # (不带 ID 过滤), 找触发/成交价与本地记录止损/止盈价 ±0.5% 内
+        # 的 state=filled 保护单, 修复归因永久"未知保护单"。
+        ref_pairs: List[Tuple[float, str]] = []
+        _pm = self.position_manager
+        if _pm.last_stop_price > 0:
+            ref_pairs.append((_pm.last_stop_price, "止损单"))
+        if _pm.last_take_profit_price > 0:
+            ref_pairs.append((_pm.last_take_profit_price, "止盈单"))
+        if ref_pairs and (stop_order_id or tp_order_id):
+            try:
+                history = await self._exchange.get_algo_order_history(
+                    symbol, algo_id="", limit=20, ord_types=ord_types
+                )
+                for order in history or []:
+                    info = order.get("info") or {}
+                    if str(info.get("state") or "").lower() != "filled":
+                        continue
+                    cand_px = 0.0
+                    for key in ("actualPx", "avgPx", "slTriggerPx", "tpTriggerPx"):
+                        try:
+                            cand_px = max(cand_px, float(info.get(key) or 0))
+                        except (TypeError, ValueError):
+                            continue
+                    if cand_px <= 0:
+                        continue
+                    for ref_px, kind in ref_pairs:
+                        if abs(cand_px - ref_px) / ref_px <= 0.005:
+                            logger.info(
+                                "[保护单归因] 追踪ID无filled, 全量扫描模糊命中 %s "
+                                "(algoId=%s, 触发/成交 %.1f ≈ 本地 %s %.1f)",
+                                kind,
+                                order.get("id"),
+                                cand_px,
+                                kind,
+                                ref_px,
+                            )
+                            return (
+                                f"{kind} (algoId={order.get('id')} 模糊匹配, "
+                                f"触发/成交 {cand_px:.1f})",
+                                cand_px,
+                            )
+            except Exception as e:
+                logger.info("[保护单归因] 模糊匹配查询失败 → 回退启发式: %s", e)
         if not found_states:
             logger.info(
                 "[保护单归因] 未查到交易所算法单状态 (止损单=%s, 止盈单=%s, "
@@ -1313,6 +1419,81 @@ class TradingBot:
             )
         except Exception as e:
             logger.debug("[保护单归因] 失败 (不影响主流程): %s", e)
+
+    async def _record_realized_pnl_from_bills(self) -> None:
+        """从交易所成交账单记录已平仓位的真实 PnL (2026-12-03 P1 修复)。
+
+        对账发现仓位已在交易所侧消失时, 旧路径只做归因日志, 不写
+        record_trade(close), 台账 PnL 只能靠启发式推断 (12-01 16:14 误估
+        -0.04% vs 实际 ~-0.86%; 12-02 00:28 误估 -0.39% vs 实际 -0.53%)。
+        此处取开仓以来的平仓方向成交 (long→sell, short→buy), 汇总
+        realizedPnl + fee 得真实 PnL (含手续费), 落库供 ML 自适应/复盘使用。
+        任何异常不中断主流程, 查询失败静默 (归因日志仍保留启发式口径)。
+        """
+        try:
+            pm = self.position_manager
+            pos = pm.position
+            if pos is None:
+                return
+            symbol = self.config.exchange.symbol
+            bills = await self._exchange.get_trade_bills(symbol, limit=20)
+            if not bills:
+                return
+            close_side = "sell" if pos.side == "long" else "buy"
+            entry_ts = 0
+            if pm.entry_time:
+                try:
+                    entry_ts = int(
+                        datetime.fromisoformat(pm.entry_time).timestamp() * 1000
+                    )
+                except ValueError:
+                    entry_ts = 0
+            realized = 0.0
+            fee_total = 0.0
+            fill_px = 0.0
+            fills = 0
+            for bill in bills:
+                try:
+                    if str(bill.get("side") or "") != close_side:
+                        continue
+                    ts = int(bill.get("ts") or 0)
+                    if entry_ts and ts < entry_ts:
+                        continue
+                    px = float(bill.get("fillPx") or 0)
+                    if px <= 0:
+                        continue
+                    realized += float(bill.get("realizedPnl") or 0)
+                    fee_total += float(bill.get("fee") or 0)
+                    fill_px = px
+                    fills += 1
+                except (TypeError, ValueError):
+                    continue
+            if fills == 0:
+                logger.info(
+                    "[真实PnL] 成交账单无开仓以来平仓方向(%s)成交 "
+                    "→ PnL 保持推断口径",
+                    close_side,
+                )
+                return
+            pnl = realized + fee_total
+            pnl_percent = (
+                (fill_px - pm.entry_price) / pm.entry_price * 100
+                if pos.side == "long" and pm.entry_price > 0
+                else (
+                    (pm.entry_price - fill_px) / pm.entry_price * 100
+                    if pm.entry_price > 0
+                    else 0.0
+                )
+            )
+            pm.record_realized_close(
+                exit_price=fill_px,
+                pnl=pnl,
+                reason="reconcile_bills",
+                extra=f"realized={realized:+.6f}, fee={fee_total:+.6f}, "
+                f"fills={fills}, pnl≈{pnl_percent:+.2f}%",
+            )
+        except Exception as e:
+            logger.debug("[真实PnL] 记录失败 (不影响主流程): %s", e)
 
     async def _maybe_oversold_bottom_buy(
         self, market_data: Dict[str, Any], current_price: float
@@ -1415,7 +1596,7 @@ class TradingBot:
 
         atr_percent = (market_data.get("technical") or {}).get("atr_percent")
 
-        logger.warning(
+        logger.info(
             "[超卖抄底] 独立通道触发: RSI=%.1f ≤ %.0f, 价格 %.1f 位于 24h 低点 "
             "%.1f 的 %.0f%% 以内 (1h=%.2f%%) → 逆势抄底 (半仓, ATR止损, "
             "审计置信度 %.2f)",
@@ -1498,7 +1679,10 @@ class TradingBot:
             return None
 
         if self._climax_short_counts.get(today, 0) >= cfg.climax_short_daily_limit:
-            logger.info(
+            # 2026-12-03 ⑦: 每周期重复跳过日志限频 (每 8 周期 1 条)
+            self._throttled_skip_log(
+                "climax_daily_limit",
+                8,
                 "[高潮做空] 技术条件满足但今日已触发 %d 次 (上限 %d) → 跳过",
                 self._climax_short_counts.get(today, 0),
                 cfg.climax_short_daily_limit,
@@ -1556,7 +1740,38 @@ class TradingBot:
             )
             return None
 
-        logger.warning(
+        # 2026-12-03 P1 修复 (12-01 11:46 误判): HTF 对齐 + 最小止损距离。
+        # ① HTF(4h) 上涨中开空 = 逆趋势 (12-01 11:46 实例: HTF=bullish,
+        #    结构=bullish, 开空后必被扫; 趋势通道已有 P1-7 对齐检查,
+        #    高潮通道此前没有)。数据不足 fail-open (与趋势通道同口径)。
+        # ② R/R 计算器止损 = 摆动高点+0.5×ATR, 可能仅距入场 0.51%
+        #    (12-01 11:46: 止损 60878.9 / 入场 60576.2) → 强趋势中必被扫损;
+        #    低于 min_stop_pct 时放弃本轮 (下周期可再评估)。
+        if cfg.climax_short_require_htf:
+            htf = self._htf_trend_direction(market_data.get("price_history") or [])
+            if htf == "unknown":
+                logger.warning(
+                    "[高潮做空] HTF 对齐检查数据不足 (需 ≥84 根 1h 收盘), "
+                    "本轮放行 (其余门禁仍生效)"
+                )
+            elif htf == "up":
+                logger.info("[高潮做空] 技术条件满足但 HTF(4h)=上涨 (逆趋势) → 跳过")
+                return None
+        stop_price = short_rr_result.stop_loss_price
+        if stop_price > 0:
+            stop_dist = (stop_price - current_price) / current_price
+            if stop_dist < cfg.climax_short_min_stop_pct:
+                logger.info(
+                    "[高潮做空] 技术条件满足但止损距离 %.2f%% < 最低门槛 %.2f%% "
+                    "(止损 %.1f / 入场 %.1f) → 跳过",
+                    stop_dist * 100,
+                    cfg.climax_short_min_stop_pct * 100,
+                    stop_price,
+                    current_price,
+                )
+                return None
+
+        logger.info(
             "[高潮做空] 独立通道触发: 价格 %.1f 位于 24h 高点 %.1f 的 %.0f%% 以内, "
             "RSI(1h)=%.1f ≥ %.0f, 做空R/R=%.2f → 开空 (半仓, 止损=%.1f 止盈=%.1f)",
             current_price,
@@ -1752,7 +1967,14 @@ class TradingBot:
             elif (side == "short" and htf != "down") or (
                 side == "long" and htf != "up"
             ):
-                logger.info("[趋势跟踪] 跳过(HTF(4h)=%s 与方向 %s 不对齐)", htf, side)
+                # 2026-12-03 ⑦: 每周期重复跳过日志限频 (每 8 周期 1 条)
+                self._throttled_skip_log(
+                    "trend_htf_misalign",
+                    8,
+                    "[趋势跟踪] 跳过(HTF(4h)=%s 与方向 %s 不对齐)",
+                    htf,
+                    side,
+                )
                 return None
 
         # 2026-11-26 P1-7: 端点禁追——价格在 24h 极值内侧 x% 内 (区间末端
@@ -1836,7 +2058,7 @@ class TradingBot:
                 stop = current_price * (1 - cfg.trend_follow_max_stop_pct)
             tp = current_price + cfg.trend_follow_safety_tp_r * (current_price - stop)
 
-        logger.warning(
+        logger.info(
             "[趋势跟踪] 独立通道触发: %s 入场=%.1f trend=%s 24h涨跌=%.2f%% "
             "RSI(1h)=%.1f 止损=%.2f 安全止盈=%.2f (半仓)",
             side,
@@ -2017,12 +2239,92 @@ class TradingBot:
 
         # 2026-11-24: 方向感知开仓方向 (多=buy, 空=sell)
         open_side = "buy" if side == "long" else "sell"
-        order_id = await self._exchange.create_order(
-            symbol=self.config.exchange.symbol,
-            side=open_side,
-            amount=amount,
-            price=None,
+        # 2026-12-03 P2 修复 (日志滑点/手续费分析): 实盘开仓改用 postOnly 限价单。
+        # 12-01 05:03 实例: 市价开空参考价 58416.9, 实际成交 58500.8 (滑点
+        # +0.144% ≈ 0.01 USDT, 占 2 日总亏损 ~6%)。postOnly 保证: 价格已穿越
+        # 点差 → 交易所拒单 (本周期放弃, 下周期独立通道可再评估), 成交时
+        # 只付 maker 费。短轮询窗口内未成交则主动撤单 (不留 stale 订单)。
+        # TEST_MODE 模拟单无滑点, 保持市价模拟路径 (零回归)。
+        use_post_only = self.config.trading.use_post_only_entry and not getattr(
+            self._exchange, "test_mode", False
         )
+        order_id = ""
+        if use_post_only:
+            spread = self.config.trading.entry_spread_pct
+            limit_px = price * (1 + spread) if side == "long" else price * (1 - spread)
+            order_id = await self._exchange.create_order(
+                symbol=self.config.exchange.symbol,
+                side=open_side,
+                amount=amount,
+                price=limit_px,
+                order_type="limit",
+                post_only=True,
+            )
+            if not order_id:
+                logger.info(
+                    "[开仓] postOnly 限价单被拒 (价格已穿越点差 %.3f%%) → "
+                    "取消本轮开仓 (下周期再评估)",
+                    spread * 100,
+                )
+                return False
+            filled = False
+            for _poll in range(3):
+                await asyncio.sleep(1.0)
+                try:
+                    from ..exchange.models.orders import OrderStatus
+
+                    status = await self._exchange.get_order_status(
+                        order_id, self.config.exchange.symbol
+                    )
+                    if status.filled_amount > 0:
+                        filled = True
+                        if status.filled_amount < amount * 0.99:
+                            logger.warning(
+                                "[开仓] postOnly 限价单部分成交 %.4f/%.4f 张, "
+                                "撤剩余",
+                                status.filled_amount,
+                                amount,
+                            )
+                            try:
+                                await self._exchange.cancel_order(
+                                    order_id, self.config.exchange.symbol
+                                )
+                            except Exception as e:
+                                logger.warning("[开仓] 部分成交后撤剩余失败: %s", e)
+                        break
+                    if status.status in (
+                        OrderStatus.CANCELED,
+                        OrderStatus.REJECTED,
+                    ):
+                        break
+                except Exception as e:
+                    logger.warning("[开仓] postOnly 订单状态查询失败: %s", e)
+                    break
+            if not filled:
+                try:
+                    await self._exchange.cancel_order(
+                        order_id, self.config.exchange.symbol
+                    )
+                except Exception as e:
+                    logger.warning("[开仓] 撤未成交 postOnly 订单失败: %s", e)
+                logger.info(
+                    "[开仓] postOnly 限价单 3s 内未成交 → 撤单并跳过本轮开仓 "
+                    "(避免滑点, 下周期再评估)"
+                )
+                return False
+            logger.info(
+                "[开仓] postOnly 限价单已成交: ID=%s, 限价=%.1f (点差 %.3f%%)",
+                order_id,
+                limit_px,
+                spread * 100,
+            )
+        else:
+            order_id = await self._exchange.create_order(
+                symbol=self.config.exchange.symbol,
+                side=open_side,
+                amount=amount,
+                price=None,
+            )
 
         if not order_id:
             logger.error("[开仓] 开仓订单创建失败，取消后续操作")

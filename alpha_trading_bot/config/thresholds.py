@@ -14,6 +14,8 @@
     from alpha_trading_bot.config.thresholds import RSI_OVERSOLD, RSI_OVERBOUGHT
 """
 
+import os
+
 # ============================================================
 # 基础超买超卖阈值（RSI 经典定义）
 # ============================================================
@@ -852,6 +854,27 @@ ADAPTIVE_BUY_STRONG_MODE_MAX_HOLD_CONFIDENCE = 0.60
 # 引用方:
 #   - ai/integrator.py: AdaptiveBuyCondition 翻转守卫 + R/R 过滤段
 EXTREME_OVERSOLD_RSI_MAX = 10.0
+
+# 2026-12-03 P1 修复 (12-01/12-02 机会审计: qwen38 置信度 50-65% 全部
+# < 0.65 开仓门禁, 268/268 周期全 HOLD, 主信号通道实际失效): "犹豫带
+# 放宽"翻转豁免。AI 提供商置信度标定系统性偏低时, 若技术买入条件以
+# 高置信度 (≥ ADAPTIVE_BUY_RELIEF_MIN_BUY_CONFIDENCE) 通过, 且 AI HOLD
+# 处于 [max_hold_conf, ADAPTIVE_BUY_RELIEF_MAX_HOLD_CONFIDENCE) 犹豫带
+# (非强 HOLD), 允许技术翻转。翻转后的 BUY 仍受执行层门禁 / R/R 过滤 /
+# 每日上限约束。
+# **默认关闭** —— 需人工确认 (先用决策日志回放校准 AI 置信度或验证
+# 放宽后信号质量), 确认后设置 ADAPTIVE_BUY_RELIEF_ENABLED=true。
+# 引用方:
+#   - ai/integrator.py: AdaptiveBuyCondition 翻转守卫
+ADAPTIVE_BUY_RELIEF_ENABLED = (
+    os.getenv("ADAPTIVE_BUY_RELIEF_ENABLED", "false").lower() == "true"
+)
+ADAPTIVE_BUY_RELIEF_MIN_BUY_CONFIDENCE = float(
+    os.getenv("ADAPTIVE_BUY_RELIEF_MIN_BUY_CONFIDENCE", "0.75")
+)
+ADAPTIVE_BUY_RELIEF_MAX_HOLD_CONFIDENCE = float(
+    os.getenv("ADAPTIVE_BUY_RELIEF_MAX_HOLD_CONFIDENCE", "0.65")
+)
 
 # 技术翻转信号置信度上限（默认 0.60）
 # 2026-11-24 13:43 回放: AI 原始 HOLD 55%, 技术翻转 BUY 后经

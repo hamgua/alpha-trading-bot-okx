@@ -67,7 +67,7 @@ def test_qwen38_timeout_mapping() -> None:
     )
     client = AIClient(config=config, api_keys=config.api_keys)
     timeout = client._get_timeout_config("qwen38")
-    assert timeout.total == 90
+    assert timeout.total == 45  # 2026-12-03 ⑦: 90→45s (超时重试总预算控制)
 
 
 @pytest.mark.asyncio

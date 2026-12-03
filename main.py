@@ -177,6 +177,51 @@ async def main() -> None:
         mode,
     )
 
+    # 2026-12-03 ⑦: 启动健康信息 — pid + 上次退出记录。
+    # 用于定位无预警重启 (12-01 18:33 进程在前周期正常结束后被外部重启,
+    # 应用日志无法区分 OOM/kill/手动重启): 退出时 (atexit/SIGTERM) 写
+    # data/bot_last_exit.json, 下次启动读取并输出; 若上次记录时间远早于
+    # 本次启动且 reason 缺失, 说明进程未走正常退出路径 (被 kill)。
+    try:
+        import atexit
+        import json as _json
+        from datetime import datetime as _dt
+
+        _exit_file = os.path.join(os.getcwd(), "data", "bot_last_exit.json")
+        prev = None
+        if os.path.exists(_exit_file):
+            with open(_exit_file, "r", encoding="utf-8") as f:
+                prev = _json.load(f)
+        if prev:
+            logger.info(
+                "[启动] 上次进程退出: ts=%s pid=%s reason=%s (当前 pid=%d)",
+                prev.get("ts"),
+                prev.get("pid"),
+                prev.get("reason"),
+                os.getpid(),
+            )
+        else:
+            logger.info("[启动] pid=%d (无上次退出记录)", os.getpid())
+
+        def _write_exit(reason: str) -> None:
+            try:
+                os.makedirs(os.path.dirname(_exit_file), exist_ok=True)
+                with open(_exit_file, "w", encoding="utf-8") as f:
+                    _json.dump(
+                        {
+                            "ts": _dt.now().isoformat(),
+                            "pid": os.getpid(),
+                            "reason": reason,
+                        },
+                        f,
+                    )
+            except Exception:
+                pass
+
+        atexit.register(_write_exit, "atexit(正常退出路径)")
+    except Exception as e:
+        logger.warning("[启动] 上次退出信息记录失败 (不影响启动): %s", e)
+
     config = Config.from_env()
 
     if args.real_trading:

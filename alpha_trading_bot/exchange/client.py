@@ -286,6 +286,7 @@ class ExchangeClient:
         order_type: str = "market",
         intent: OrderIntent = OrderIntent.OPEN,
         position_side: str = "",
+        post_only: bool = False,
     ) -> str:
         """创建订单"""
         if self.test_mode:
@@ -297,7 +298,7 @@ class ExchangeClient:
             return simulated_id
 
         return await self._order_service.create_order(
-            symbol, side, amount, price, order_type, intent, position_side
+            symbol, side, amount, price, order_type, intent, position_side, post_only
         )
 
     async def create_order_with_status(
@@ -309,6 +310,7 @@ class ExchangeClient:
         order_type: str = "market",
         intent: OrderIntent = OrderIntent.OPEN,
         position_side: str = "",
+        post_only: bool = False,
     ) -> OrderResult:
         """创建订单并返回状态。"""
         if self.test_mode:
@@ -330,7 +332,7 @@ class ExchangeClient:
             )
 
         return await self._order_service.create_order_with_status(
-            symbol, side, amount, price, order_type, intent, position_side
+            symbol, side, amount, price, order_type, intent, position_side, post_only
         )
 
     async def create_confirmed_market_order(
@@ -549,6 +551,34 @@ class ExchangeClient:
         if last_error and not collected:
             logger.error(f"[算法订单查询] 全部 ordType 查询失败: {last_error}")
         return collected
+
+    async def get_trade_bills(self, symbol: str, limit: int = 20) -> list:
+        """获取成交账单 (OKX GET /trade/bills, 2026-12-03 日志分析 P1 修复)。
+
+        返回原始账单列表, 每条含 realizedPnl (已实现盈亏, 含多空对冲),
+        fee (手续费, 负值), fillPx, side (开平方向 buy/sell 按账单口径),
+        ts 等字段。用于对账平仓时记录真实 PnL, 取代启发式推断。
+        查询失败返回空列表 (best-effort, 调用方回退估算口径)。
+        """
+        try:
+            method = get_callable(
+                self.exchange,
+                "private_get_trade_bills",
+                "privateGetTradeBills",
+            )
+            if method is None:
+                raise RuntimeError("OKX trade-bills endpoint is unavailable")
+            params = {"instId": okx_inst_id_from_symbol(symbol), "limit": str(limit)}
+            response = await self._get_raw_executor().call(
+                "private_get_trade_bills",
+                "privateGetTradeBills",
+                params,
+                unavailable_message="OKX trade-bills endpoint is unavailable",
+            )
+            return list(response.get("data") or [])
+        except Exception as e:
+            logger.info(f"[成交账单] 查询失败 (回退估算口径): {e}")
+            return []
 
     async def cleanup(self) -> None:
         """清理"""

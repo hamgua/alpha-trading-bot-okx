@@ -519,6 +519,17 @@ class PositionManager:
             )
         else:
             self._position = None
+            # 2026-12-03 日志分析 (P1 修复): 同步清空持久化持仓状态。
+            # 旧实现只清内存, 磁盘状态文件残留旧持仓 → 进程重启后
+            # _restore_from_persistence 恢复幽灵仓位 (12-01 18:33 实例:
+            # 16:14 已确认平掉的空单被重启恢复并重复归因/重打冷却)。
+            # clear_position 对空状态是幂等无副作用的。
+            try:
+                self._persistence.clear_position()
+            except Exception as e:
+                logger.warning(
+                    f"[仓位更新] 交易所无持仓, 持久化清空失败 " f"(下轮对账重试): {e}"
+                )
             logger.info("[仓位更新] 交易所返回无持仓信息")
 
     def calculate_stop_price(
@@ -977,6 +988,37 @@ class PositionManager:
             "entry_price": self._entry_price,
             "stop_order_id": self._stop_order_id,
         }
+
+    def record_realized_close(
+        self,
+        exit_price: float,
+        pnl: float,
+        reason: str,
+        extra: str = "",
+    ) -> None:
+        """记录一笔平仓交易, PnL 为交易所账单真实值 (2026-12-03 P1 修复)。
+
+        对账平仓路径 (仓位在交易所侧被保护单平掉) 专用; 与 clear_position
+        的估算口径区分, reason 以 reconcile_bills 开头。任何异常不中断主流程。
+        """
+        if self._position is None:
+            return
+        try:
+            self._persistence.record_trade(
+                trade_type="close",
+                symbol=self._position.symbol,
+                side=self._position.side,
+                amount=self._position.amount,
+                price=exit_price,
+                pnl=pnl,
+                reason=f"{reason} {extra}".strip(),
+            )
+            logger.info(
+                f"[真实PnL] 已落库: {self._position.symbol} {self._position.side} "
+                f"exit={exit_price:.1f}, pnl={pnl:+.6f} USDT ({extra})"
+            )
+        except Exception as e:
+            logger.warning(f"[真实PnL] 落库失败 (不影响主流程): {e}")
 
     def clear_position(self) -> None:
         """清空持仓信息（并持久化）"""

@@ -32,6 +32,7 @@ async def test_open_position_closes_when_stop_loss_fails():
 
     class MockExchange:
         symbol = "BTC/USDT:USDT"
+        test_mode = False
 
         async def calculate_max_contracts(self, price, leverage):
             return 0.01
@@ -39,7 +40,7 @@ async def test_open_position_closes_when_stop_loss_fails():
         def normalize_order_size(self, amount):
             return amount
 
-        async def create_order(self, symbol, side, amount, price=None, order_type="market"):
+        async def create_order(self, symbol, side, amount, price=None, order_type="market", intent=None, position_side="", post_only=False):
             if side == "buy":
                 order_created["open"] = True
                 return "open-order-1"
@@ -47,6 +48,18 @@ async def test_open_position_closes_when_stop_loss_fails():
                 order_created["close"] = True
                 return "close-order-1"
             return ""
+
+        async def get_order_status(self, order_id, symbol):
+            from types import SimpleNamespace
+            from alpha_trading_bot.exchange.models.orders import OrderStatus
+            return SimpleNamespace(
+                order_id=order_id,
+                status=OrderStatus.CLOSED,
+                filled_amount=0.01,
+            )
+
+        async def cancel_order(self, order_id, symbol):
+            return (True, "ok")
 
         async def create_stop_loss(self, symbol, side, amount, stop_price):
             order_created["stop"] = True
@@ -74,6 +87,7 @@ async def test_open_position_succeeds_with_stop_loss():
 
     class MockExchange:
         symbol = "BTC/USDT:USDT"
+        test_mode = False
 
         async def calculate_max_contracts(self, price, leverage):
             return 0.01
@@ -81,7 +95,7 @@ async def test_open_position_succeeds_with_stop_loss():
         def normalize_order_size(self, amount):
             return amount
 
-        async def create_order(self, symbol, side, amount, price=None, order_type="market"):
+        async def create_order(self, symbol, side, amount, price=None, order_type="market", intent=None, position_side="", post_only=False):
             if side == "buy":
                 order_created["open"] = True
                 return "open-order-1"
@@ -89,6 +103,18 @@ async def test_open_position_succeeds_with_stop_loss():
                 order_created["close"] = True
                 return "close-order-1"
             return ""
+
+        async def get_order_status(self, order_id, symbol):
+            from types import SimpleNamespace
+            from alpha_trading_bot.exchange.models.orders import OrderStatus
+            return SimpleNamespace(
+                order_id=order_id,
+                status=OrderStatus.CLOSED,
+                filled_amount=0.01,
+            )
+
+        async def cancel_order(self, order_id, symbol):
+            return (True, "ok")
 
         async def create_stop_loss(self, symbol, side, amount, stop_price):
             order_created["stop"] = True
@@ -125,6 +151,7 @@ async def test_open_position_skips_state_for_simulated_order():
 
     class MockExchange:
         symbol = "BTC/USDT:USDT"
+        test_mode = False
 
         async def calculate_max_contracts(self, price, leverage):
             return 0.01
@@ -132,8 +159,20 @@ async def test_open_position_skips_state_for_simulated_order():
         def normalize_order_size(self, amount):
             return amount
 
-        async def create_order(self, symbol, side, amount, price=None, order_type="market"):
+        async def create_order(self, symbol, side, amount, price=None, order_type="market", intent=None, position_side="", post_only=False):
             return "SIMULATED_ORDER_BUY_123"
+
+        async def get_order_status(self, order_id, symbol):
+            from types import SimpleNamespace
+            from alpha_trading_bot.exchange.models.orders import OrderStatus
+            return SimpleNamespace(
+                order_id=order_id,
+                status=OrderStatus.CLOSED,
+                filled_amount=0.01,
+            )
+
+        async def cancel_order(self, order_id, symbol):
+            return (True, "ok")
 
         async def create_stop_loss(self, symbol, side, amount, stop_price):
             return "SIMULATED_STOP_123"

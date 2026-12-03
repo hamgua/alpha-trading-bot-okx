@@ -103,10 +103,11 @@ class OrderService:
         order_type: str = "market",
         intent: OrderIntent = OrderIntent.OPEN,
         position_side: str = "",
+        post_only: bool = False,
     ) -> str:
         """创建订单（向后兼容，返回order_id）"""
         result = await self.create_order_with_status(
-            symbol, side, amount, price, order_type, intent, position_side
+            symbol, side, amount, price, order_type, intent, position_side, post_only
         )
         return result.order_id
 
@@ -119,6 +120,7 @@ class OrderService:
         order_type: str = "market",
         intent: OrderIntent = OrderIntent.OPEN,
         position_side: str = "",
+        post_only: bool = False,
     ) -> OrderResult:
         """
         创建订单并返回完整状态
@@ -154,6 +156,7 @@ class OrderService:
                         order_type,
                         intent,
                         position_side,
+                        post_only,
                     ),
                 )
             else:
@@ -280,6 +283,7 @@ class OrderService:
         order_type: str,
         intent: OrderIntent = OrderIntent.OPEN,
         position_side: str = "",
+        post_only: bool = False,
     ) -> Dict[str, Any]:
         """绕过 ccxt load_markets，直接调用 OKX 普通下单接口。"""
         params = {
@@ -291,6 +295,11 @@ class OrderService:
         }
         if order_type != "market" and price is not None:
             params["px"] = format_okx_number(price)
+        # 2026-12-03 P2 修复 (日志滑点分析): postOnly 限价开仓。
+        # 价格已穿越点差时交易所直接拒单 (本周期放弃开仓),
+        # 成交时只付 maker 费, 不付 taker 滑点。
+        if post_only and order_type != "market":
+            params["postOnly"] = "true"
 
         pos_mode = self._detect_pos_mode()
         if pos_mode == self.POS_MODE_HEDGE:

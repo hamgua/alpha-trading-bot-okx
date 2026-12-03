@@ -36,7 +36,8 @@ async def test_timeout_error_is_retried(monkeypatch: pytest.MonkeyPatch) -> None
         jev_context: Any = None,
     ) -> str:
         calls.append(1)
-        if len(calls) < 3:
+        # 2026-12-03 ⑦: MAX_RETRIES 3→2, 第二次成功
+        if len(calls) < 2:
             raise ValueError("AI[qwen38]请求超时")
         return "hold confidence:80%"
 
@@ -45,7 +46,7 @@ async def test_timeout_error_is_retried(monkeypatch: pytest.MonkeyPatch) -> None
     result = await client._call_ai_with_retry("qwen38", {}, "sk-x")
 
     assert result == "hold confidence:80%"
-    assert len(calls) == 3  # 前两次超时被重试，第三次成功
+    assert len(calls) == 2  # 第一次超时被重试，第二次成功
 
 
 @pytest.mark.asyncio
@@ -151,13 +152,13 @@ async def test_retry_exhaustion_raises_last_error(
 def test_timeout_config_has_connect_deadline() -> None:
     """连接阶段必须有独立短超时（sock_connect），推理阶段仍用 total。
 
-    端点 TCP 挂起时不应耗完整个 90s（含推理预算），否则 3 次重试
-    在一个 15 分钟周期内根本排不下；连接 15s 失败 → 3 次尝试共约
-    50s，瞬态故障可在周期内恢复。
+    端点 TCP 挂起时不应耗完整个推理预算，否则重试总预算
+    在一个 15 分钟周期内根本排不下。
+    2026-12-03 ⑦: qwen38 总预算 90→45s, 重试 3→2 → 最坏 ~1.5min。
     """
     client = _make_client()
     timeout = client._get_timeout_config("qwen38")
-    assert timeout.total == 90  # 推理总预算不变
+    assert timeout.total == 45  # 2026-12-03 ⑦: 推理总预算 90→45
     assert timeout.sock_connect == 15  # 连接阶段 15s 快速失败
 
 

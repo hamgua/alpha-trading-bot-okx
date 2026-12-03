@@ -326,7 +326,7 @@ class TestClimaxShortChannel:
             integrator=SimpleNamespace(
                 risk_reward_calculator=MagicMock(
                     calculate_for_short=MagicMock(
-                        return_value=_rr_result(rr, 62500.0, 60800.0)
+                        return_value=_rr_result(rr, 63500.0, 60800.0)
                     )
                 )
             )
@@ -353,8 +353,43 @@ class TestClimaxShortChannel:
         kwargs = bot._open_position.call_args.kwargs  # type: ignore[union-attr]
         assert kwargs["side"] == "short"
         assert kwargs["size_factor"] == 0.5
-        assert kwargs["stop_price_override"] == 62500.0
+        assert kwargs["stop_price_override"] == 63500.0
         assert kwargs["tp_price_override"] == 60800.0
+
+    def _bot_with_rr_stop(self, tmp_path: Path, rr: float, sl: float) -> TradingBot:
+        bot = _make_bot(tmp_path, live=True)
+        bot._open_position = AsyncMock(return_value=True)  # type: ignore[assignment]
+        bot._ai_client = SimpleNamespace(  # type: ignore[assignment]
+            integrator=SimpleNamespace(
+                risk_reward_calculator=MagicMock(
+                    calculate_for_short=MagicMock(
+                        return_value=_rr_result(rr, sl, 60800.0)
+                    )
+                )
+            )
+        )
+        return bot
+
+    @pytest.mark.asyncio
+    async def test_min_stop_distance_skips(self, tmp_path) -> None:
+        """2026-12-03: 止损距离 0.32% < 最低门槛 0.8% → 跳过 (12-01 11:46 误判:
+        止损 60878.9 / 入场 60576.2 = 0.51%, 开空后必被扫损)。"""
+        bot = self._bot_with_rr_stop(tmp_path, rr=3.0, sl=62900.0)
+        result = await bot._maybe_climax_short(self._market(62700.0, 71.0), 62700.0)
+        assert result is None
+        bot._open_position.assert_not_awaited()  # type: ignore[attr-defined]
+
+    @pytest.mark.asyncio
+    async def test_htf_up_trend_blocks_short(self, tmp_path) -> None:
+        """2026-12-03: HTF(4h)=上涨中禁止逆势开空 (12-01 11:46 误判:
+        HTF=bullish + 结构 bullish 时开空)。"""
+        bot = self._bot_with_rr(tmp_path, rr=3.0)
+        # 100 根单调上升 1h 收盘 → 4h 聚合后 SMA10/20 上行 → HTF=up
+        market = self._market(62700.0, 71.0)
+        market["price_history"] = [60000.0 + i * 30.0 for i in range(100)]
+        result = await bot._maybe_climax_short(market, 62700.0)
+        assert result is None
+        bot._open_position.assert_not_awaited()  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
     async def test_false_positive_excluded_by_rsi(self, tmp_path) -> None:
@@ -403,7 +438,7 @@ class TestClimaxShortChannel:
             integrator=SimpleNamespace(
                 risk_reward_calculator=MagicMock(
                     calculate_for_short=MagicMock(
-                        return_value=_rr_result(3.0, 62500.0, 60800.0)
+                        return_value=_rr_result(3.0, 63500.0, 60800.0)
                     )
                 )
             )

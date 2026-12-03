@@ -169,7 +169,10 @@ class AIClient:
     """AI信号客户端 - 支持单AI/多AI融合"""
 
     # 重试配置
-    MAX_RETRIES = 3
+    # 2026-12-03 ⑦ 稳定性: 3→2。15m 周期内 3 次 × 90s 超时重试会吃掉
+    # 近 1/4 周期 (12-01 09:44/11:03/11:05 三次 qwen38 超时共 ~4 分钟)。
+    # 可经 AI_MAX_RETRIES 覆盖 (默认 2)。
+    MAX_RETRIES = int(os.getenv("AI_MAX_RETRIES", "2"))
     BASE_DELAY = 1.0  # 基础延迟（秒）
     MAX_DELAY = 10.0  # 最大延迟（秒）
     BACKOFF_FACTOR = 2.0  # 退避因子
@@ -935,10 +938,24 @@ class AIClient:
             "qwen": 45,
             "gemini": 75,
             "minimax": 120,  # MiniMax 可能需要更长超时
-            "qwen38": 90,  # 自建 ninfer 推理模型，思考链较长，放宽超时
+            "qwen38": 45,  # 2026-12-03 ⑦: 90→45s (超时重试总预算 <= ~1.5min)
         }
 
-        timeout_seconds = timeout_map.get(provider, 60)
+        # 2026-12-03 ⑦: 支持环境变量覆盖 (如 AI_TIMEOUT_QWEN38_SECONDS=30)
+        env_key = f"AI_TIMEOUT_{provider.upper()}_SECONDS"
+        env_override = os.getenv(env_key)
+        if env_override:
+            try:
+                timeout_seconds = int(env_override)
+            except ValueError:
+                logger.warning(
+                    "AI[%s] 环境变量 %s=%r 非法, 使用默认超时",
+                    provider,
+                    env_key,
+                    env_override,
+                )
+        else:
+            timeout_seconds = timeout_map.get(provider, 60)
         # 连接阶段独立短超时：端点 TCP 挂起时 15s 快速失败而非耗完推理预算，
         # 为周期内的指数退避重试留出空间；健康端点连接 <1s，正常路径无影响
         return aiohttp_module.ClientTimeout(total=timeout_seconds, sock_connect=15)

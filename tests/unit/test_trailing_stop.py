@@ -155,16 +155,18 @@ def _make_slm(tmp_path: Path, pm: PositionManager) -> tuple:
 @pytest.mark.asyncio
 async def test_trailing_forces_update_within_tolerance(tmp_path: Path) -> None:
     # long, entry=100, initial_stop=98 (R=2), current=102 (恰 1R)。
-    # 现有 entry-based 紧密追踪 (highest×0.9998=101.9796) 比我的保本 (100.1) 更紧,
-    # merge 取更紧者 → 最终 101.9796。old=100.0 → 变化 1.98% < tolerance 5%:
-    # 无 force_update 时会被容错窗口吞掉; trailing_active 时必须强制更新。
+    # 2026-12-03 ④: entry-based 棘轮候选 (101.9796) 被封顶 入场×99.98%=99.98,
+    # 且封顶后 (99.98) 低于现有止损 (100.0) → 保留 100.0 (封顶不得放松);
+    # trailing 1R 保本候选 100.1 更紧 → 最终 100.1。old=100.0 → 变化 0.1% <
+    # tolerance 5%: 无 force_update 时会被容错窗口吞掉; trailing_active 时
+    # 必须强制更新。
     pm = _make_pm(tmp_path)
     pm.update_position(0.01, 100.0, "BTC-USDT-SWAP", side="long")
     pm.set_stop_order("SL_EXIST", 100.0)
     pm.set_initial_stop(98.0)
     pm.update_price_tracking(102.0, "long")
     expected = max(
-        pm.calculate_stop_price_unified(102.0),
+        min(pm.calculate_stop_price_unified(102.0), 100.0 * 0.9998),
         pm.calculate_trailing_stop(102.0, 0.005),
     )
     slm, exchange = _make_slm(tmp_path, pm)

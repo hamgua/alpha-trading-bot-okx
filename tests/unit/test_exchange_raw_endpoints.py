@@ -245,6 +245,7 @@ async def test_exchange_client_forwards_order_intent_and_position_side(
         "market",
         OrderIntent.CLOSE,
         "long",
+        False,  # post_only (2026-12-03 ⑤ 新增参数)
     )
 
 

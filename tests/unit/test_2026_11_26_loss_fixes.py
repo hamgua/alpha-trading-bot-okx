@@ -135,8 +135,9 @@ async def test_ratchet_short_trailing_still_tightens(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_ratchet_long_entry_based_tightens_only(tmp_path: Path) -> None:
-    """多仓: 有 initial_stop 时 entry-based 追踪 (highest×99.98%) 只允许
-    上移; 价格回落但仍在止损上方时, 止损保持不下移。
+    """多仓: 有 initial_stop 时 entry-based 追踪只允许上移;
+    2026-12-03 ④ 修复后棘轮上移封顶 入场价×99.98% (保本锁定, 绝不锁亏),
+    利润锁定由 trailing (1R 保本 / 2R 极值) 承担; 价格回落时止损不下移。
 
     注: 价格回落穿越止损 (stop ≥ 当前价) 时, 既有"方向安全钳位"接管
     (交易所侧止损单本应先于本地对账触发), 不属于棘轮语义。
@@ -147,23 +148,48 @@ async def test_ratchet_long_entry_based_tightens_only(tmp_path: Path) -> None:
     pm.set_initial_stop(98.0)
     slm, exchange = _make_slm(tmp_path, pm)
 
-    # 价格上涨到 104: entry-based 追踪上移 (104×99.98% = 103.9792)
+    # 价格上涨到 104 (2R 浮盈): 棘轮候选 104×99.98% 被封顶 99.98 (保本),
+    # trailing 2R 候选 = 104 - 3×(0.005×104) = 102.44 更紧 → 最终 102.44
     await slm.update_stop_loss(104.0, atr_percent=0.005)
     assert exchange.create_stop_loss.await_count >= 1
     first_stop = exchange.create_stop_loss.call_args.kwargs["stop_price"]
-    assert first_stop == pytest.approx(103.9792, rel=1e-6)
+    assert first_stop == pytest.approx(102.44, rel=1e-3)
 
     # 价格回落到 103.0 (仍在止损上方): 止损不得下移
     await slm.update_stop_loss(103.0, atr_percent=0.005)
-    assert pm.last_stop_price == pytest.approx(103.9792, rel=1e-6)
+    assert pm.last_stop_price == pytest.approx(102.44, rel=1e-3)
 
-    # 新高 106: 继续上移
+    # 新高 106: trailing 继续上移 (106 - 3×(0.005×106) = 104.41)
     before = exchange.create_stop_loss.await_count
     await slm.update_stop_loss(106.0, atr_percent=0.005)
     if exchange.create_stop_loss.await_count > before:
         new_stop = exchange.create_stop_loss.call_args.kwargs["stop_price"]
-        assert new_stop == pytest.approx(106.0 * 0.9998, rel=1e-6)
+        assert new_stop == pytest.approx(106.0 - 3 * 0.005 * 106.0, rel=1e-3)
         assert new_stop > first_stop
+
+
+@pytest.mark.asyncio
+async def test_ratchet_long_floating_loss_no_tighten(tmp_path: Path) -> None:
+    """2026-12-03 ④ 回归 (12-02 00:02→00:28 误判): 多仓浮亏状态
+    (当前价 < 入场价, 含市价单滑点) 时, entry-based 棘轮不得把 2.5% 结构
+    止损收紧到噪声带。实例: 入场 61017.8, 结构止损 59476.46 (2.5%),
+    旧逻辑 00:12 即收紧到 60712.71 → 25 分钟后 -0.53% 扫损。
+    """
+    pm = _make_pm(tmp_path)
+    pm.update_position(0.01, 61017.8, "BTC-USDT-SWAP", side="long")
+    pm.set_stop_order("SL0", 59476.46)
+    pm.set_initial_stop(59476.46)
+    slm, exchange = _make_slm(tmp_path, pm)
+
+    # 00:12 实例: 当前价 60856.8 < 入场 61017.8 (滑点浮亏 -0.26%)
+    await slm.update_stop_loss(60856.8, atr_percent=0.008)
+    if exchange.create_stop_loss.await_count >= 1:
+        got = exchange.create_stop_loss.call_args.kwargs["stop_price"]
+        # 止损必须仍贴近 2.5% 结构止损, 而不是被压到入场附近
+        assert got <= pytest.approx(59476.46, rel=0.01)
+    else:
+        # 容错窗口内跳过更新也是合格行为 (止损保持 59476.46)
+        assert pm.last_stop_price == pytest.approx(59476.46, rel=1e-6)
 
 
 @pytest.mark.asyncio

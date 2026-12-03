@@ -156,12 +156,43 @@ class StopLossManager:
                 unified_stop = self._position_manager.calculate_stop_price_unified(
                     current_price
                 )
-                if unified_stop > base_stop:
-                    logger.info(
-                        f"[止损更新-棘轮] 初始止损已锁定, entry-based 追踪上移 "
-                        f"{base_stop:.2f} → {unified_stop:.2f} (只收紧不放松)"
+                # 2026-12-03 P1 修复 (12-02 00:02→00:28 误判): 多单侧对称修复。
+                # 旧逻辑在入场后 10 分钟就把 2.5% 结构止损棘轮上移到 entry-based
+                # (≈最高价×99.98%), 叠加滑点浮亏时把止损压回 15m 噪声带 →
+                # 0.53% 亏损扫损 (59476.46 → 60712.71)。与 11-26 P0-1 三笔趋势
+                # 空单复盘是同类问题, 当时只修了空单侧。现:
+                # - 浮亏状态 (当前价 < 入场价) 跳过棘轮: 不在滑点浮亏上再收紧;
+                # - 上移封顶 入场价×99.98% (保本锁定, 绝不锁亏)。
+                entry_price = self._position_manager.entry_price
+                if entry_price > 0 and current_price < entry_price:
+                    logger.debug(
+                        "[止损更新-棘轮] 初始止损已锁定, 多仓浮亏 "
+                        "(当前价 %.2f < 入场 %.2f) → 跳过棘轮收紧, 保留结构止损 %.2f",
+                        current_price,
+                        entry_price,
+                        base_stop,
                     )
-                    new_stop = unified_stop
+                    new_stop = base_stop
+                elif unified_stop > base_stop:
+                    capped = entry_price * 0.9998 if entry_price > 0 else unified_stop
+                    target = min(unified_stop, capped)
+                    if target > base_stop:
+                        new_stop = target
+                        logger.info(
+                            f"[止损更新-棘轮] 初始止损已锁定, entry-based 追踪上移 "
+                            f"{base_stop:.2f} → {new_stop:.2f} "
+                            f"(只收紧不放松, 上限=入场保本 {capped:.2f})"
+                        )
+                    else:
+                        logger.debug(
+                            "[止损更新-棘轮] 初始止损已锁定, 多仓 entry-based 候选 "
+                            "%.2f 封顶后 %.2f 未高于现有止损 %.2f → 保留 "
+                            "(封顶不得放松)",
+                            unified_stop,
+                            capped,
+                            base_stop,
+                        )
+                        new_stop = base_stop
                 else:
                     logger.debug(
                         "[止损更新-棘轮] 初始止损已锁定, 多仓保留现有止损 %.2f "

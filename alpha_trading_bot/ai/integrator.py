@@ -23,6 +23,9 @@ from dataclasses import dataclass
 from alpha_trading_bot.config.thresholds import (
     ADAPTIVE_BUY_HOLD_FLIP_MAX_HOLD_CONFIDENCE,
     ADAPTIVE_BUY_STRONG_MODE_MAX_HOLD_CONFIDENCE,
+    ADAPTIVE_BUY_RELIEF_ENABLED,
+    ADAPTIVE_BUY_RELIEF_MIN_BUY_CONFIDENCE,
+    ADAPTIVE_BUY_RELIEF_MAX_HOLD_CONFIDENCE,
     EXTREME_OVERSOLD_RSI_MAX,
     SIGNAL_DISCOUNT_FLOOR,
     TECHNICAL_FLIP_CONFIDENCE_CAP,
@@ -569,6 +572,30 @@ class AISignalIntegrator:
                                 f"极端超卖豁免: RSI(1h)={_extreme_rsi:.1f} ≤ "
                                 f"{EXTREME_OVERSOLD_RSI_MAX:.0f}, AI HOLD "
                                 f"{original_confidence:.0%} 不拦截 oversold_rebound"
+                            )
+                        elif (
+                            original_signal == "HOLD"
+                            and original_confidence >= max_hold_conf
+                            and original_confidence
+                            < ADAPTIVE_BUY_RELIEF_MAX_HOLD_CONFIDENCE
+                            and ADAPTIVE_BUY_RELIEF_ENABLED
+                            and buy_result.confidence
+                            >= ADAPTIVE_BUY_RELIEF_MIN_BUY_CONFIDENCE
+                        ):
+                            # 2026-12-03 P1 修复 (犹豫带放宽, 默认关闭, 需人工
+                            # 确认后开启 ADAPTIVE_BUY_RELIEF_ENABLED=true):
+                            # AI 置信度标定系统性偏低 (qwen38 连续 48h 50-65%,
+                            # 永远到不了 0.65 门禁) 时, 高置信度技术买入
+                            # (≥75%) + AI 犹豫带 HOLD (非强 HOLD) 不再拦截。
+                            allow_flip = True
+                            flip_block_reason = ""
+                            strong_mode_note = " (犹豫带放宽)"
+                            result.adjustments_made.append(
+                                f"犹豫带放宽: AI HOLD {original_confidence:.0%} "
+                                f"< {ADAPTIVE_BUY_RELIEF_MAX_HOLD_CONFIDENCE:.0%} "
+                                f"且技术买入 {buy_result.mode} 置信度 "
+                                f"{buy_result.confidence:.0%} ≥ "
+                                f"{ADAPTIVE_BUY_RELIEF_MIN_BUY_CONFIDENCE:.0%}"
                             )
                         elif (
                             original_signal == "HOLD"
