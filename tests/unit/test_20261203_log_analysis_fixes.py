@@ -31,6 +31,8 @@ def _make_config(live: bool = True) -> Config:
             test_mode=not live,
             real_trading_confirmed=True,
             runtime_environment="prod" if live else "dev",
+            # 测试加速: postOnly 成交确认窗口 1s (生产默认 5s)
+            entry_fill_wait_seconds=1,
         ),
     )
 

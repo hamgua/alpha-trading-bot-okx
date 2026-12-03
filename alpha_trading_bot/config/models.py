@@ -209,6 +209,9 @@ class TradingConfig:
     # (本周期放弃, 下周期再评估), 成交时只付 maker 费 + 零滑点。
     use_post_only_entry: bool = True
     entry_spread_pct: float = 0.0005
+    # postOnly 成交确认窗口 (秒, 每 1s 轮询一次): 窗口内未成交 → 撤单跳过本轮
+    # (2026-12-03 追加需求 C4: 3→5s, 减少波动剧烈时的入场摩擦)
+    entry_fill_wait_seconds: int = 5
     # ---- 趋势跟踪独立通道 (2026-11-25 / 模块 0) ----
     # SMA10/20 1h 趋势方向 + 24h 涨跌幅 ±2% + RSI 排除 → 趋势方向半仓开仓。
     # 回放依据: 11-13→11-25 真实数据 7 笔 +6.34R (修正后基线), 命中目标场景
@@ -413,6 +416,11 @@ class TradingConfig:
         if not 0 < self.entry_spread_pct <= 0.005:
             errors.append(
                 f"entry_spread_pct ({self.entry_spread_pct}) 不在有效范围 (0-0.005]"
+            )
+        if not 1 <= self.entry_fill_wait_seconds <= 60:
+            errors.append(
+                f"entry_fill_wait_seconds ({self.entry_fill_wait_seconds}) "
+                "不在有效范围 [1-60]"
             )
         if not 0 < self.trend_follow_change_pct <= 50:
             errors.append(
@@ -964,6 +972,7 @@ class Config:
                 use_post_only_entry=os.getenv("USE_POST_ONLY_ENTRY", "true").lower()
                 == "true",
                 entry_spread_pct=float(os.getenv("ENTRY_SPREAD_PCT", "0.0005")),
+                entry_fill_wait_seconds=int(os.getenv("ENTRY_FILL_WAIT_SECONDS", "5")),
                 trend_follow_enabled=os.getenv("TREND_FOLLOW_ENABLED", "true").lower()
                 == "true",
                 trend_follow_change_pct=float(

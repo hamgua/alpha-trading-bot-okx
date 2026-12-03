@@ -2268,7 +2268,9 @@ class TradingBot:
                 )
                 return False
             filled = False
-            for _poll in range(3):
+            # 2026-12-03 追加需求 C4: 成交确认窗口可配置 (默认 5s, 原 3s)
+            fill_wait = self.config.trading.entry_fill_wait_seconds
+            for _poll in range(fill_wait):
                 await asyncio.sleep(1.0)
                 try:
                     from ..exchange.models.orders import OrderStatus
@@ -2308,8 +2310,9 @@ class TradingBot:
                 except Exception as e:
                     logger.warning("[开仓] 撤未成交 postOnly 订单失败: %s", e)
                 logger.info(
-                    "[开仓] postOnly 限价单 3s 内未成交 → 撤单并跳过本轮开仓 "
-                    "(避免滑点, 下周期再评估)"
+                    "[开仓] postOnly 限价单 %ds 内未成交 → 撤单并跳过本轮开仓 "
+                    "(避免滑点, 下周期再评估)",
+                    fill_wait,
                 )
                 return False
             logger.info(
