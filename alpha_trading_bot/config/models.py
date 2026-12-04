@@ -652,10 +652,11 @@ class AIConfig:
                 "gemini": os.getenv("GOOGLE_API_KEY", os.getenv("GEMINI_API_KEY", "")),
                 "minimax": os.getenv("MINIMAX_API_KEY", ""),
                 # 自建 ninfer 服务 (2026-12-04: 端点已校验 key, 需真实 key)。
-                # 环境变量更名 NINFER_API_KEY (自建服务命名), 旧名 QWEN38_API_KEY
+                # 环境变量更名 QWEN_SELF_BUILT_API_KEY (自建服务命名), 旧名 QWEN38_API_KEY
                 # 仍兼容回退 (存量部署零改动)。
                 "qwen38": os.getenv(
-                    "NINFER_API_KEY", os.getenv("QWEN38_API_KEY", "sk-anything")
+                    "QWEN_SELF_BUILT_API_KEY",
+                    os.getenv("QWEN38_API_KEY", "sk-anything"),
                 ),
             },
         )
