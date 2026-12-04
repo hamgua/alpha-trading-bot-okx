@@ -503,6 +503,21 @@ class TradingConfig:
         return errors
 
 
+# ============================================================
+# 提供商 ID 别名表 (2026-12-05 渠道化更名)
+# ============================================================
+# qwen38 是跟随旧模型 (Qwen3.8-27B) 命名的历史 ID; 换自建渠道
+# qwen4-35b-a3b-fp8 后更名为 qwen_self_built (渠道语义)。
+# 旧名保留为别名 (存量部署 .env 的 AI_DEFAULT_PROVIDER=qwen38 仍可用),
+# 在 from_env / validate / client / providers 各入口统一转换。
+PROVIDER_ALIASES = {"qwen38": "qwen_self_built"}
+
+
+def resolve_provider(name: str) -> str:
+    """旧 provider ID → 新 ID; 无别名原样返回。"""
+    return PROVIDER_ALIASES.get(name, name)
+
+
 @dataclass
 class AIConfig:
     """AI配置"""
@@ -535,7 +550,7 @@ class AIConfig:
         "qwen",
         "gemini",
         "minimax",
-        "qwen38",
+        "qwen_self_built",  # 2026-12-05: qwen38 → qwen_self_built (旧名走别名)
     ]
     VALID_STRATEGIES = [
         "weighted",
@@ -550,7 +565,7 @@ class AIConfig:
         errors = []
         if self.mode not in self.VALID_MODES:
             errors.append(f"AI模式 '{self.mode}' 无效，可选: {self.VALID_MODES}")
-        if self.default_provider not in self.VALID_PROVIDERS:
+        if resolve_provider(self.default_provider) not in self.VALID_PROVIDERS:
             errors.append(
                 f"AI提供商 '{self.default_provider}' 无效，可选: {self.VALID_PROVIDERS}"
             )
@@ -564,7 +579,7 @@ class AIConfig:
         invalid_fusion_providers = [
             provider
             for provider in self.fusion_providers
-            if provider not in self.VALID_PROVIDERS
+            if resolve_provider(provider) not in self.VALID_PROVIDERS
         ]
         if invalid_fusion_providers:
             errors.append(
@@ -574,7 +589,7 @@ class AIConfig:
         invalid_weight_keys = [
             provider
             for provider in self.fusion_weights.keys()
-            if provider not in self.VALID_PROVIDERS
+            if resolve_provider(provider) not in self.VALID_PROVIDERS
         ]
         if invalid_weight_keys:
             errors.append(f"融合权重包含未知provider: {invalid_weight_keys}")
@@ -610,7 +625,7 @@ class AIConfig:
 
         fusion_providers_str = os.getenv("AI_FUSION_PROVIDERS", "deepseek,kimi")
         fusion_providers = [
-            provider.strip()
+            resolve_provider(provider.strip())
             for provider in fusion_providers_str.split(",")
             if provider.strip()
         ]
@@ -626,7 +641,9 @@ class AIConfig:
                 if not provider:
                     continue
                 try:
-                    raw_fusion_weights[provider] = float(value.strip())
+                    raw_fusion_weights[resolve_provider(provider)] = float(
+                        value.strip()
+                    )
                 except ValueError:
                     continue
 
@@ -639,7 +656,9 @@ class AIConfig:
             block_degraded_buy=os.getenv("AI_BLOCK_DEGRADED_BUY", "true").lower()
             == "true",
             mode=os.getenv("AI_MODE", "single"),
-            default_provider=os.getenv("AI_DEFAULT_PROVIDER", "deepseek"),
+            default_provider=resolve_provider(
+                os.getenv("AI_DEFAULT_PROVIDER", "deepseek")
+            ),
             fusion_providers=fusion_providers,
             fusion_strategy=os.getenv("AI_FUSION_STRATEGY", "weighted"),
             fusion_weights=fusion_weights,
@@ -654,7 +673,7 @@ class AIConfig:
                 # 自建 ninfer 服务 (2026-12-04: 端点已校验 key, 需真实 key)。
                 # 环境变量更名 QWEN_SELF_BUILT_API_KEY (自建服务命名), 旧名 QWEN38_API_KEY
                 # 仍兼容回退 (存量部署零改动)。
-                "qwen38": os.getenv(
+                "qwen_self_built": os.getenv(
                     "QWEN_SELF_BUILT_API_KEY",
                     os.getenv("QWEN38_API_KEY", "sk-anything"),
                 ),

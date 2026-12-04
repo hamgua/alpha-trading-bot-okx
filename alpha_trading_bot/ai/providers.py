@@ -2,6 +2,8 @@
 AI提供商配置
 """
 
+from alpha_trading_bot.config.models import resolve_provider
+
 # AI提供商配置
 PROVIDERS = {
     "deepseek": {
@@ -36,10 +38,12 @@ PROVIDERS = {
     # 2026-10-04 起走反向代理域名（原直连 140.206.177.114:16078 有 TCP 挂起问题）
     # 2026-12-04: 模型 qwen3.8-27b → qwen4-35b-a3b-fp8 (地址不变);
     # API key 环境变量更名 QWEN38_API_KEY → QWEN_SELF_BUILT_API_KEY (自建服务命名,
-    # 旧名仍兼容回退)。provider ID 保持 qwen38 不变 (引用面太广)。
+    # 旧名仍兼容回退)。
+    # 2026-12-05: 渠道化更名 provider ID qwen38 → qwen_self_built (旧名走
+    # PROVIDER_ALIASES 别名); base_url 域名含 qwen38 字样但服务地址不变。
     # 注意: 模型默认开启思考模式 (reasoning_content)，max_tokens 需按推理模型处理
     # 注意: 新端点校验 API key，QWEN_SELF_BUILT_API_KEY 必须配置真实 key（占位 sk-anything 会被拒）
-    "qwen38": {
+    "qwen_self_built": {
         "base_url": "https://test-qwen38-27b.xxfcloud.com/v1/chat/completions",
         "model": "qwen4-35b-a3b-fp8",
         # 2026-12-05: 日志展示名 (提供商ID → 部署标识:模型名),
@@ -68,8 +72,8 @@ def get_provider_config(
     Raises:
         ValueError: 当 provider 未注册且禁用回退，或 fallback_provider 无效
     """
-    if provider in PROVIDERS:
-        return PROVIDERS[provider]
+    if resolve_provider(provider) in PROVIDERS:
+        return PROVIDERS[resolve_provider(provider)]
 
     if not allow_fallback:
         raise ValueError(f"未知AI提供商: {provider}")

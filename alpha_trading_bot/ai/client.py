@@ -22,7 +22,7 @@ import time
 from collections import defaultdict
 from typing import Any, Dict, Optional, Tuple
 
-from alpha_trading_bot.config.models import AIConfig
+from alpha_trading_bot.config.models import AIConfig, resolve_provider
 from alpha_trading_bot.utils.observability import (
     record_fallback_invocation,
     record_gemini_request,
@@ -519,8 +519,9 @@ class AIClient:
 
         2026-12-05: 有 display_name 的提供商只显示渠道标识
         (如 qwen38 → "QWEN_SELF_BUILT:qwen4-35b-a3b-fp8")——provider ID
-        "qwen38" 是跟随旧模型命名的历史产物, 不再展示; 内部 ID/配置/
-        超时映射保持不变。无 display_name 的提供商原样返回。
+        "qwen38" 是跟随旧模型命名的历史 ID, 2026-12-05 已渠道化更名为
+        qwen_self_built (resolve_provider 统一转换); 无 display_name 的
+        提供商原样返回。
         """
         try:
             display = get_provider_config(provider).get("display_name")
@@ -532,7 +533,7 @@ class AIClient:
         self, market_data: Dict[str, Any], jev_context: Optional[str] = None
     ) -> tuple:
         """单AI模式，返回 (signal, confidence)"""
-        provider = self.config.default_provider
+        provider = resolve_provider(self.config.default_provider)
         self._last_llm_provider = provider
         api_key = self.api_keys.get(provider, "")
         logger.info(f"[AI请求] 单AI模式, 提供商: {self._provider_label(provider)}")
@@ -562,7 +563,7 @@ class AIClient:
     ) -> tuple:
         """多AI融合模式 - 并行调用多个AI并融合结果"""
         self._last_llm_provider = "fusion"
-        providers = self.config.fusion_providers
+        providers = [resolve_provider(p) for p in self.config.fusion_providers]
         fusion_weights = self._get_normalized_fusion_weights()
         logger.info(
             f"[AI请求] 多AI融合模式, 提供商列表: "
@@ -990,10 +991,11 @@ class AIClient:
         defaults = {
             "minimax": 3000,
             "deepseek": 3000,
-            "qwen38": 8000,  # 2000→3000→8000 (2026-11 截断修复)
+            # 2026-12-05: qwen38 → qwen_self_built (渠道化更名)
+            "qwen_self_built": 8000,  # 2000→3000→8000 (2026-11 截断修复)
         }
-        value = defaults.get(provider, 0)
-        env_key = f"AI_MAX_TOKENS_{provider.upper()}"
+        value = defaults.get(resolve_provider(provider), 0)
+        env_key = f"AI_MAX_TOKENS_{resolve_provider(provider).upper()}"
         env_override = os.getenv(env_key)
         if env_override:
             try:
@@ -1017,10 +1019,13 @@ class AIClient:
             "qwen": 45,
             "gemini": 75,
             "minimax": 120,  # MiniMax 可能需要更长超时
-            "qwen38": 45,  # 2026-12-03 ⑦: 90→45s (超时重试总预算 <= ~1.5min)
+            # 2026-12-03 ⑦: 90→45s (超时重试总预算 <= ~1.5min)
+            # 2026-12-05: qwen38 → qwen_self_built (渠道化更名)
+            "qwen_self_built": 45,
         }
 
-        # 2026-12-03 ⑦: 支持环境变量覆盖 (如 AI_TIMEOUT_QWEN38_SECONDS=30)
+        # 2026-12-03 ⑦: 支持环境变量覆盖 (如 AI_TIMEOUT_QWEN_SELF_BUILT_SECONDS=30)
+        provider = resolve_provider(provider)
         env_key = f"AI_TIMEOUT_{provider.upper()}_SECONDS"
         env_override = os.getenv(env_key)
         if env_override:

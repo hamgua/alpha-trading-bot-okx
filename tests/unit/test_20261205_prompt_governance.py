@@ -173,10 +173,10 @@ def test_reasoning_max_tokens_default_and_override(
 ) -> None:
     """AI_MAX_TOKENS_{PROVIDER} 覆盖生效; 非法值回退默认; 未配置提供商=0。"""
     client = _make_client()
-    monkeypatch.delenv("AI_MAX_TOKENS_QWEN38", raising=False)
+    monkeypatch.delenv("AI_MAX_TOKENS_QWEN_SELF_BUILT", raising=False)
     assert client._reasoning_max_tokens("qwen38") == 8000
-    monkeypatch.setenv("AI_MAX_TOKENS_QWEN38", "12000")
+    monkeypatch.setenv("AI_MAX_TOKENS_QWEN_SELF_BUILT", "12000")
     assert client._reasoning_max_tokens("qwen38") == 12000
-    monkeypatch.setenv("AI_MAX_TOKENS_QWEN38", "not-a-number")
+    monkeypatch.setenv("AI_MAX_TOKENS_QWEN_SELF_BUILT", "not-a-number")
     assert client._reasoning_max_tokens("qwen38") == 8000
     assert client._reasoning_max_tokens("kimi") == 0
