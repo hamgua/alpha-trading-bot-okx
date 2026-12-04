@@ -513,6 +513,20 @@ class AIClient:
 
             return result.final_signal
 
+    @staticmethod
+    def _provider_label(provider: str) -> str:
+        """提供商展示名: qwen38 → "qwen38(QWEN_SELF_BUILT:qwen4-35b-a3b-fp8)"。
+
+        2026-12-05: provider ID 与部署模型解耦 (换模型不改 ID), 日志附带
+        "部署标识:模型名" 便于多环境/多模型对照归因; 无 display_name 的
+        提供商原样返回。
+        """
+        try:
+            display = get_provider_config(provider).get("display_name")
+        except Exception:
+            display = None
+        return f"{provider}({display})" if display else provider
+
     async def _get_single_signal(
         self, market_data: Dict[str, Any], jev_context: Optional[str] = None
     ) -> tuple:
@@ -520,7 +534,7 @@ class AIClient:
         provider = self.config.default_provider
         self._last_llm_provider = provider
         api_key = self.api_keys.get(provider, "")
-        logger.info(f"[AI请求] 单AI模式, 提供商: {provider}")
+        logger.info(f"[AI请求] 单AI模式, 提供商: {self._provider_label(provider)}")
 
         # 使用带重试的调用
         response = await self._call_ai_with_retry(
@@ -537,7 +551,7 @@ class AIClient:
 
         await log_signal_distribution(signal, source=provider)
         logger.info(
-            f"[AI响应] 提供商={provider}, 信号={signal}, "
+            f"[AI响应] 提供商={self._provider_label(provider)}, 信号={signal}, "
             f"置信度={confidence}% (归一化={confidence_normalized})"
         )
         return signal, confidence_normalized
@@ -549,7 +563,10 @@ class AIClient:
         self._last_llm_provider = "fusion"
         providers = self.config.fusion_providers
         fusion_weights = self._get_normalized_fusion_weights()
-        logger.info(f"[AI请求] 多AI融合模式, 提供商列表: {providers}")
+        logger.info(
+            f"[AI请求] 多AI融合模式, 提供商列表: "
+            f"{[self._provider_label(p) for p in providers]}"
+        )
 
         # 并行调用（带重试机制）
         tasks = []
@@ -604,7 +621,10 @@ class AIClient:
                 if confidence_normalized is None:
                     confidence_normalized = 0.50
                     logger.warning(f"[AI响应] {provider}: 置信度解析失败，使用默认0.50")
-                logger.info(f"[AI响应] {provider}: 信号={signal}, 置信度={conf_str}")
+                logger.info(
+                    f"[AI响应] {self._provider_label(provider)}: "
+                    f"信号={signal}, 置信度={conf_str}"
+                )
             except Exception as e:
                 logger.error(f"[AI解析错误] {provider}: {e}")
                 failed_providers.append(provider)
@@ -961,13 +981,30 @@ class AIClient:
         思考过程消耗 output tokens, 配额不足时最终答案被截断 →
         content 为空 → 降级从 reasoning_content 提取信号 (质量打折)。
         2026-11 日志: qwen38 3000 配额两次截断, 提升到 8000。
+        2026-12-05: 支持环境变量覆盖 AI_MAX_TOKENS_{PROVIDER}
+        (如 AI_MAX_TOKENS_QWEN38=12000)——换 qwen4-35b-a3b-fp8 后思考链
+        长度未知, 先默认不变, 观察 max_tokens_truncated 指标后再调。
         非推理模型返回 0 (不覆盖默认 100)。
         """
-        return {
+        defaults = {
             "minimax": 3000,
             "deepseek": 3000,
             "qwen38": 8000,  # 2000→3000→8000 (2026-11 截断修复)
-        }.get(provider, 0)
+        }
+        value = defaults.get(provider, 0)
+        env_key = f"AI_MAX_TOKENS_{provider.upper()}"
+        env_override = os.getenv(env_key)
+        if env_override:
+            try:
+                value = int(env_override)
+            except ValueError:
+                logger.warning(
+                    "AI[%s] 环境变量 %s=%r 非法, 使用默认 max_tokens",
+                    provider,
+                    env_key,
+                    env_override,
+                )
+        return value
 
     def _get_timeout_config(self, provider: str) -> Any:
         """获取提供商特定超时配置"""

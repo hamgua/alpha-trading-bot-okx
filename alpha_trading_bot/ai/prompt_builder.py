@@ -17,6 +17,12 @@ from alpha_trading_bot.config.thresholds import (
     PROMPT_SHORT_TERM_BUY_THRESHOLD,
     PROMPT_DEEPSEEK_LOW_POSITION_THRESHOLD,
     PROMPT_DEEPSEEK_REBOUND_RSI_MAX,
+    PROMPT_DIR_CONF_MAX,
+    PROMPT_DIR_CONF_MIN,
+    PROMPT_HOLD_CONF_EXCEPTION_MAX,
+    PROMPT_HOLD_CONF_MAX,
+    PROMPT_HOLD_CONF_MIN,
+    PROMPT_RR_GATE_MIN,
 )
 
 
@@ -49,6 +55,13 @@ class PromptConfig:
     deepseek_low_position_threshold: float = PROMPT_DEEPSEEK_LOW_POSITION_THRESHOLD
     deepseek_rebound_mode_enabled: bool = True
     deepseek_rebound_rsi_max: float = PROMPT_DEEPSEEK_REBOUND_RSI_MAX
+    # 2026-12-05: 置信度带与 R/R 引导阈值集中化 (env 可覆盖, 见 thresholds.py)
+    hold_conf_min: int = PROMPT_HOLD_CONF_MIN
+    hold_conf_max: int = PROMPT_HOLD_CONF_MAX
+    hold_conf_exception_max: int = PROMPT_HOLD_CONF_EXCEPTION_MAX
+    dir_conf_min: int = PROMPT_DIR_CONF_MIN
+    dir_conf_max: int = PROMPT_DIR_CONF_MAX
+    rr_gate_min: float = PROMPT_RR_GATE_MIN
 
 
 class PromptBuilder:
@@ -428,13 +441,13 @@ class PromptBuilder:
 
 ⚠️ 交易员决策优先级（必须按此顺序思考）：
    1. 先看市场结构 → 判断是上涨结构(HH+HL)、下跌结构(LH+LL)还是震荡
-   2. 再看风险收益比 → 潜在收益必须是风险的2倍以上才值得入场
+   2. 再看风险收益比 → 潜在收益必须是风险的{cls._cfg().rr_gate_min}倍以上才值得入场
    3. 然后看持仓状态 → 有持仓时优先管理风险
    4. 最后看入场时机 → 等待确认信号，不追涨杀跌
 
 ⚠️ 资深交易员核心原则：
    - 顺势而为：上涨结构只做多，下跌结构只做空；结构方向为"short"时优先考虑做空
-   - 风险收益比门禁：R/R < 2:1 的交易不做
+   - 风险收益比门禁：R/R < {cls._cfg().rr_gate_min}:1 的交易不做（追加场景同受此约束）
    - 耐心等待：不在信号出现的第一时间入场，等待回踩确认
    - 止损坚决：结构破位立即离场，不抱幻想
    - 让利润奔跑：盈利仓位用移动止盈保护，不轻易止盈
@@ -445,30 +458,30 @@ class PromptBuilder:
     MACD Histogram > 0 （多头动能）
     布林带位置 < {cls._cfg().buy_bb_position:.0f}% （价格在中轨下方）
     ADX > {cls._cfg().buy_adx_threshold:.0f} （有趋势）
-    ⚠️ 1小时跌幅 > -2% 时，禁止买入！
+    ⚠️ 1h 跌幅超过 2%（即涨跌幅 < -2%）时，禁止买入！
     ⚠️ 趋势方向为 "down" 时，禁止买入！
 
-【追加买入场景】（以下情况也可考虑买入，适当放宽条件）:
+【追加买入场景】（以下情况也可考虑买入，同样受 R/R 门禁约束）:
     【动量买入】：1小时涨幅 > 0.5% 且 RSI < 75 → 可买入
     【低位买入】：价格位置 < 30% 且 RSI < 78 → 可买入
     【突破买入】：1小时涨幅 > 1% 且 趋势向上 → 可买入
-    【超跌买入】：1小时跌幅 > -1.5% 且 RSI < 35 → 可买入
+    【超跌买入】：1h 跌幅在 1.5%~2% 且 RSI < 35 → 可买入（跌幅超过 2% 按暴跌保护处理，禁止买入）
 
 【交易员专业入场模式】（以下场景是资深交易员最青睐的入场时机）:
     【回调买入】（黄金入场点）：上涨趋势中价格回调到支撑位附近，RSI从高位回落至45-55区间，MACD仍为正值 → 这是最佳入场时机，风险最低收益最高
     【突破回踩买入】：价格突破前期高点后回踩确认，回踩不破前高且成交量配合 → 趋势确认后入场，胜率最高
     【结构确认买入】：出现HH(Higher High)+HL(Higher Low)上涨结构，当前价格在最近低点之上 → 顺势入场，结构保护
 
-2. 超卖反弹模式（RSI < {cls._cfg().oversold_rsi_threshold:.0f} 且 1h跌幅在 -1.5% ~ -2.5% 区间）:
+2. 超卖反弹模式（RSI < {cls._cfg().oversold_rsi_threshold:.0f} 且 1h跌幅在 1.5% ~ 2% 区间，即涨跌幅 -2% ~ -1.5%）:
    - 可适当放宽买入条件，允许买入
+   - ⚠️ 仅在趋势不为 "down" 时有效（下跌趋势中禁止抄底反弹）
    - 趋势强度要求降至 > 0.10（原 > {cls._cfg().buy_trend_strength}）
    - RSI < 35 即可（原 < {cls._cfg().buy_rsi_threshold:.0f}）
    - 布林带位置 < 50%（原 < {cls._cfg().buy_bb_position:.0f}%）
    - ADX > 10 即可（原 > {cls._cfg().buy_adx_threshold:.0f}）
    - ⚠️ 仓位控制在正常仓位的 {cls._cfg().oversold_position_factor:.0%}
-   - ⚠️ 1小时跌幅 < -2.5% 时，禁止抄底
-   - ⚠️ 暴跌期间（1小时跌幅 > -2%），禁止开仓
-   - ⚠️ 暴跌期间（1小时跌幅 > -2%），有持仓则优先考虑减仓或止损
+   - ⚠️ 暴跌保护线（全 prompt 统一口径）：1h 跌幅超过 2%（涨跌幅 < -2%）时，
+     无论空仓持仓一律禁止开仓/抄底；有持仓则优先考虑减仓或止损
 
 3. 做空条件（无持仓时，满足任一可考虑做空，使用 short 信号输出）:
 
@@ -489,7 +502,7 @@ class PromptBuilder:
    - ⚠️ 不禁止在低位做空（下跌趋势中低位做空是顺势）
    - ⚠️ 但如果价格位置 < 15%（极低位）需谨慎，可能接近反弹
 
-【追加做空场景】（以下情况也可考虑做空，适当放宽条件）:
+【追加做空场景】（以下情况也可考虑做空，同样受 R/R 门禁约束；高潮顶做空除外，其专属门槛为 2.5）:
    【高位做空】：价格位置 > 70% 且 RSI > 72 → 可做空
    【动量做空】：1小时跌幅 > -0.5% 且 趋势向下 → 可做空
    【MACD做空】：MACD < 0 且 MACD 继续下行 → 可做空
@@ -531,11 +544,11 @@ class PromptBuilder:
 
 【风险控制优先级】
 1. 绝不逆趋势交易（趋势为"down"时绝不买入）
-2. 风险收益比不足不入场（潜在收益/风险 < 2:1 时不出BUY/SHORT信号）
+2. 风险收益比不足不入场（潜在收益/风险 < {cls._cfg().rr_gate_min}:1 时不出BUY/SHORT信号）
 3. 绝不追高（RSI>70不买）
 4. 趋势减弱时优先保盈或减仓
 5. 高波动市场（ATR>5%）降低仓位或观望
-6. ⚠️ 暴跌保护：1小时跌幅 > -2% 时，禁止开仓，优先减仓
+6. ⚠️ 暴跌保护：1h 跌幅超过 2%（涨跌幅 < -2%）时，禁止开仓，优先减仓
 7. ⚠️ 超卖反弹模式需控制仓位为正常仓位的 {cls.OVERSOLD_POSITION_FACTOR:.0%}
 8. 结构破位必须止损（跌破前低时立即卖出，不抱幻想）
 
@@ -544,12 +557,6 @@ class PromptBuilder:
 - 可适当放宽买入条件，积极参与趋势行情
 - 动量强劲时，RSI < 72 即可考虑买入（原70）
 - 趋势强度 > 0.3 时，可适当忽略轻微超买信号
-
-【超卖反弹模式】
-- 当 RSI < 30 且 1h跌幅在 -1.5% ~ -2.5% 区间时，触发超卖反弹模式
-- ⚠️ 注意：超卖反弹模式仅在趋势不为"down"时有效
-- ⚠️ 下跌趋势中（趋势为"down"）禁止触发超卖反弹买入
-- 暴跌期间（1h跌幅 > -2%）仍禁止开仓
 
 【强制输出要求】
 ⚠️ 你必须先在内心完成推理，然后只输出一个 JSON 对象，不要输出任何前缀、解释、Markdown 或代码块。
@@ -564,7 +571,7 @@ JSON 格式必须完全符合：
 - reason: 20字以内，说明最主要原因
 - long_score / short_score / close_score: 0-100 的整数，用于表达三个方向的机会质量
 - hold_reason: signal=hold 时必须填写；非 hold 时可为空字符串
-- HOLD 置信度必须在 25-65；只有熔断、暴跌保护、极高波动或明显指标冲突时，HOLD 才能高于60
+- HOLD 置信度必须在 {cls._cfg().hold_conf_min}-{cls._cfg().hold_conf_max} 的整数区间；仅熔断、暴跌保护、极高波动或明显指标冲突四种例外情形可取 ({cls._cfg().hold_conf_max}, {cls._cfg().hold_conf_exception_max}]，禁止高于 {cls._cfg().hold_conf_exception_max}
 - 如果 long_score 或 short_score >= 70 且对应 R/R 达标，不允许输出高置信度 HOLD
 
 【置信度计算指引】（用于内心推理参考，不要输出）
@@ -576,7 +583,7 @@ JSON 格式必须完全符合：
 - ATR > 5%（高波动） → -10%~-15%
 - 1小时跌幅 > 2%（快速下跌） → -15%~-25%
 - 趋势与决策方向相反 → -15%
-- 置信度范围：BUY/SHORT 50%-90%, HOLD 25%-65%"""
+- 置信度范围：BUY/SHORT {cls._cfg().dir_conf_min}%-{cls._cfg().dir_conf_max}%, HOLD {cls._cfg().hold_conf_min}%-{cls._cfg().hold_conf_max}%（例外情形最高 {cls._cfg().hold_conf_exception_max}%）"""
 
 
 def build_prompt(

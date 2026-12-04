@@ -522,6 +522,28 @@ PROMPT_DEEPSEEK_LOW_POSITION_THRESHOLD = 0.35
 PROMPT_DEEPSEEK_REBOUND_RSI_MAX = 65
 
 # ============================================================
+# Prompt 置信度带与 R/R 引导阈值 (2026-12-05 统一治理, env 可覆盖)
+# ============================================================
+# 背景: qwen3.8-27b → qwen4-35b-a3b-fp8 换模型 + prompt 矛盾清理。
+# 置信度带数值暂不变 (新模型标定分布需实盘观察 2-3 天后再调),
+# 但全部集中到此处可 env 覆盖, 调带不再改代码。
+# HOLD 置信度下/上限 (默认 25-65)。上限与 MIN_CONFIDENCE_OPEN=0.65 嘬合:
+# 按规则 HOLD 不过开仓门禁, 开仓依赖 BUY/SHORT 原生信号或 B1 技术翻转。
+PROMPT_HOLD_CONF_MIN = int(os.getenv("PROMPT_HOLD_CONF_MIN", "25"))
+PROMPT_HOLD_CONF_MAX = int(os.getenv("PROMPT_HOLD_CONF_MAX", "65"))
+# 例外情形 (熔断/暴跌保护/极高波动/明显指标冲突) 的 HOLD 上限 (默认 70)。
+# 旧文案 "必须在 25-65" 与 "才能高于60" 自相矛盾, 统一为明确数学区间。
+PROMPT_HOLD_CONF_EXCEPTION_MAX = int(os.getenv("PROMPT_HOLD_CONF_EXCEPTION_MAX", "70"))
+# BUY/SHORT 置信度范围 (默认 50-90)
+PROMPT_DIR_CONF_MIN = int(os.getenv("PROMPT_DIR_CONF_MIN", "50"))
+PROMPT_DIR_CONF_MAX = int(os.getenv("PROMPT_DIR_CONF_MAX", "90"))
+# R/R 引导门禁 (默认 1.5)。旧 prompt 三处口径冲突: "R/R<2:1 不做" /
+# 追加场景不提 R/R / 高潮做空 2.5 (后者为通道专属, 保留)。
+# 1.5 位于执行层 LONG_MIN_RR_THRESHOLD=1.0 与旧引导值 2.0 之间,
+# 平衡机会数量与信号质量。
+PROMPT_RR_GATE_MIN = float(os.getenv("PROMPT_RR_GATE_MIN", "1.5"))
+
+# ============================================================
 # 优化版 Prompt（prompt_optimizer）阈值
 # ============================================================
 

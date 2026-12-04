@@ -42,6 +42,9 @@ PROVIDERS = {
     "qwen38": {
         "base_url": "https://test-qwen38-27b.xxfcloud.com/v1/chat/completions",
         "model": "qwen4-35b-a3b-fp8",
+        # 2026-12-05: 日志展示名 (提供商ID → 部署标识:模型名),
+        # [AI请求]/[AI响应] 日志附带, 便于多环境/多模型对照归因
+        "display_name": "QWEN_SELF_BUILT:qwen4-35b-a3b-fp8",
     },
 }
 
