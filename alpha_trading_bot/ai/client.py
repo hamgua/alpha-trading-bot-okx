@@ -515,17 +515,18 @@ class AIClient:
 
     @staticmethod
     def _provider_label(provider: str) -> str:
-        """提供商展示名: qwen38 → "qwen38(QWEN_SELF_BUILT:qwen4-35b-a3b-fp8)"。
+        """提供商日志展示名。
 
-        2026-12-05: provider ID 与部署模型解耦 (换模型不改 ID), 日志附带
-        "部署标识:模型名" 便于多环境/多模型对照归因; 无 display_name 的
-        提供商原样返回。
+        2026-12-05: 有 display_name 的提供商只显示渠道标识
+        (如 qwen38 → "QWEN_SELF_BUILT:qwen4-35b-a3b-fp8")——provider ID
+        "qwen38" 是跟随旧模型命名的历史产物, 不再展示; 内部 ID/配置/
+        超时映射保持不变。无 display_name 的提供商原样返回。
         """
         try:
             display = get_provider_config(provider).get("display_name")
         except Exception:
             display = None
-        return f"{provider}({display})" if display else provider
+        return display if display else provider
 
     async def _get_single_signal(
         self, market_data: Dict[str, Any], jev_context: Optional[str] = None

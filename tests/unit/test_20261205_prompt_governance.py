@@ -150,12 +150,10 @@ def test_qwen38_display_name() -> None:
     assert config["model"] == "qwen4-35b-a3b-fp8"
 
 
-def test_provider_label_with_and_without_display_name() -> None:
-    """_provider_label: 有 display_name 附加标识, 无则原样返回。"""
-    assert (
-        AIClient._provider_label("qwen38")
-        == "qwen38(QWEN_SELF_BUILT:qwen4-35b-a3b-fp8)"
-    )
+def test_provider_label_channel_only() -> None:
+    """有 display_name 只显示渠道标识 (不再前缀历史 provider ID qwen38)。"""
+    assert AIClient._provider_label("qwen38") == ("QWEN_SELF_BUILT:qwen4-35b-a3b-fp8")
+    # 无 display_name 的提供商原样返回
     assert AIClient._provider_label("kimi") == "kimi"
     assert AIClient._provider_label("nonexistent_provider") == ("nonexistent_provider")
 
