@@ -234,8 +234,9 @@ class SustainedDeclineDetector:
                 f"[持续下跌检测] 使用日跌幅估算周期高点: {start_price} (日跌幅: {daily_change}%)"
             )
 
-        start_time = ()
-        start_time = (
+        # P0-2 fix: 移除死赋值 `start_time = ()`（mypy: tuple[()] 与
+        # datetime|None 类型冲突；运行期虽被下一行覆盖，但属于隐患代码）
+        start_time: Optional[datetime] = (
             market_data.get("cycle_start_time")
             or cycle_start_time
             or self._cycle_high_time

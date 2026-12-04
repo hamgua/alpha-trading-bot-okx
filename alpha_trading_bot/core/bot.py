@@ -99,6 +99,9 @@ class TradingBot:
         self._ai_failure_streak = 0
         # 2026-12-03 ⑦ 日志卫生: 每周期重复跳过日志限频计数器
         self._skip_log_counters: Dict[str, int] = {}
+        # P1 fix: 交易执行中标记（周期超时时改用软等待, 防止硬取消
+        # 把 "市价单已成交、止损单未创建" 的窗口切成裸仓）
+        self._trade_execution_in_progress = False
 
     @property
     def exchange(self):
@@ -169,6 +172,9 @@ class TradingBot:
 
         # 检查是否需要恢复止损单
         if not self.position_manager.has_position():
+            # P0 fix: 无持仓时交易所侧若仍有残留保护单, 必然是孤儿单
+            # (平仓后取消失败/崩溃遗留), 后续触发可能反向开仓 → 统一清理
+            await self._cleanup_orphan_algo_orders()
             return
 
         # 查找交易所现有的止损单
@@ -186,6 +192,16 @@ class TradingBot:
         # 触发，仓位已平，不会走到这里）。
         if not self.position_manager.take_profit_order_id:
             await self._recreate_take_profit_order()
+
+    async def _cleanup_orphan_algo_orders(self) -> None:
+        """P0: 清理交易所侧残留算法单（委托 PositionRecoveryManager）"""
+        from .position_recovery import PositionRecoveryManager
+
+        manager = PositionRecoveryManager(self._exchange, self.position_manager)
+        try:
+            await manager.cleanup_orphan_algo_orders()
+        except Exception as e:
+            logger.warning(f"[孤儿单清理] 清理失败 (不影响启动): {e}")
 
     async def _recreate_stop_order(self) -> None:
         """重建止损单"""
@@ -286,24 +302,68 @@ class TradingBot:
 
     # 交易周期全局超时（秒）- 防止 AI 调用或交易所调用挂起导致整个 bot 阻塞
     TRADING_CYCLE_TIMEOUT = 300  # 5分钟
+    # P1 fix: 超时时若有交易执行在途, 软等待宽限期（秒）, 不硬取消
+    TRADE_EXECUTION_GRACE_SECONDS = 120
 
     async def _trading_cycle(self, first_run: bool = False) -> None:
-        """单次交易周期（带全局超时保护）"""
+        """单次交易周期（带周期超时保护）。
+
+        P1 修复: 旧实现用 wait_for 硬取消整个周期, 若超时恰好落在
+        "市价单已成交、止损单未创建/状态未落盘" 之间, 会留下裸仓且
+        本地状态缺失。新实现: 超时时若有交易执行在途 → 软等待至完成;
+        无交易在途 → 才硬取消。
+        """
         # 1. 等待周期
         await self.scheduler.wait_for_next_cycle(first_run)
 
+        task = asyncio.ensure_future(self._execute_trading_cycle())
+        timed_out = False
         try:
+            # shield: 外层超时不直接取消内层任务, 由下方按在途状态决定处置
             await asyncio.wait_for(
-                self._execute_trading_cycle(),
+                asyncio.shield(task),
                 timeout=self.TRADING_CYCLE_TIMEOUT,
             )
         except asyncio.TimeoutError:
-            logger.error(
-                f"[交易周期] 交易周期超时 ({self.TRADING_CYCLE_TIMEOUT}秒)，强制结束本周期"
-            )
+            timed_out = True
         except Exception as e:
             logger.error(f"[交易周期] 交易周期异常: {e}")
             logger.exception("详细错误:")
+            return
+
+        if not timed_out:
+            return
+
+        logger.error(
+            f"[交易周期] 交易周期超时 ({self.TRADING_CYCLE_TIMEOUT}秒)，结束本周期"
+        )
+
+        if self._trade_execution_in_progress and not task.done():
+            logger.error(
+                "[交易周期] 检测到交易执行在途 → 软等待完成 (不硬取消, "
+                "避免开/平仓被中途打断产生裸仓)"
+            )
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(task),
+                    timeout=self.TRADE_EXECUTION_GRACE_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.critical(
+                    "[交易周期] 宽限期后交易执行仍未完成, 任务留在后台继续运行"
+                )
+            except Exception as e:
+                logger.error(f"[交易周期] 软等待期间周期异常: {e}")
+            return
+
+        # 无交易在途 → 安全硬取消
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error(f"[交易周期] 交易周期异常: {e}")
 
     async def _execute_trading_cycle(self) -> None:
         """执行交易周期的核心逻辑"""
@@ -2138,6 +2198,31 @@ class TradingBot:
         tp_price_override: Optional[float] = None,
         origin: str = "ai",
     ) -> bool:
+        """开仓包装: 设置在途交易标记 (P1: 周期超时软等待, 防硬取消)"""
+        self._trade_execution_in_progress = True
+        try:
+            return await self._open_position_impl(
+                price=price,
+                size_factor=size_factor,
+                side=side,
+                atr_percent=atr_percent,
+                stop_price_override=stop_price_override,
+                tp_price_override=tp_price_override,
+                origin=origin,
+            )
+        finally:
+            self._trade_execution_in_progress = False
+
+    async def _open_position_impl(
+        self,
+        price: float,
+        size_factor: float = 1.0,
+        side: str = "long",
+        atr_percent: Optional[float] = None,
+        stop_price_override: Optional[float] = None,
+        tp_price_override: Optional[float] = None,
+        origin: str = "ai",
+    ) -> bool:
         """开仓 - 根据余额动态计算交易量 (2026-11-24: 多空双向)
 
         止损保护：如果止损单创建失败，立即市价平仓，不允许无止损持仓。
@@ -2504,6 +2589,14 @@ class TradingBot:
         )
 
     async def _close_position(self, price: float) -> None:
+        """平仓包装: 设置在途交易标记 (P1: 周期超时软等待, 防硬取消)"""
+        self._trade_execution_in_progress = True
+        try:
+            await self._close_position_impl(price)
+        finally:
+            self._trade_execution_in_progress = False
+
+    async def _close_position_impl(self, price: float) -> None:
         """平仓"""
         if not self.position_manager.has_position():
             logger.warning("[平仓] 无持仓，跳过平仓")
@@ -2528,6 +2621,14 @@ class TradingBot:
 
         # 2026-11-24: 方向感知平仓 (空仓平仓=buy, 多仓平仓=sell)
         close_side = "buy" if position.side == "short" else "sell"
+
+        # P0 修复: 平仓顺序改为 "先撤保护单 → 再下平仓单"。
+        # 旧顺序先市价平仓再撤止损/止盈单, 存在两个洞:
+        # 1) 撤单失败仅 warning, 随后 clear_position 清掉本地状态 →
+        #    交易所残留孤儿算法单, 后续触发可能反向开仓;
+        # 2) 全量平仓后到撤单完成前, 止损/止盈单仍存活, 构成反向触发窗口。
+        failed_cancel_ids = await self._cancel_protection_orders_before_close()
+
         order_id = await self._exchange.create_order(
             symbol=self.config.exchange.symbol,
             side=close_side,
@@ -2541,48 +2642,104 @@ class TradingBot:
             logger.info(f"[平仓] TEST_MODE 模拟平仓: ID={order_id}, 跳过状态清理")
             return
 
+        if not order_id:
+            # P0: 平仓单失败 → 仓位仍在但保护单已撤, 重建止损保护并保留本地持仓
+            logger.error("[平仓] 平仓订单创建失败, 重建止损保护 (保留本地持仓)")
+            await self._restore_stop_protection_after_failed_close(price)
+            return
+
         logger.info(f"[平仓] 平仓订单创建成功: 订单ID={order_id}")
 
-        if self.position_manager.stop_order_id:
-            logger.info(f"[平仓] 取消旧止损单: {self.position_manager.stop_order_id}")
-            try:
-                cancel_result = await self._exchange.cancel_algo_order(
-                    self.position_manager.stop_order_id, self.config.exchange.symbol
-                )
-                cancel_success, cancel_reason = cancel_result
-                if cancel_success:
-                    logger.info("[平仓] 止损单取消成功")
-                elif cancel_reason == "already_gone":
-                    logger.info("[平仓] 止损单已不存在(可能已触发)")
-                else:
-                    logger.warning("[平仓] 取消止损单失败")
-            except Exception as e:
-                logger.warning(f"[平仓] 取消止损单异常: {e}")
-
-        # P1-3: 同步取消旧止盈单（与止损单同一 cancel_algo_order 路径）
-        if self.position_manager.take_profit_order_id:
-            logger.info(
-                f"[平仓] 取消旧止盈单: {self.position_manager.take_profit_order_id}"
-            )
-            try:
-                cancel_result = await self._exchange.cancel_algo_order(
-                    self.position_manager.take_profit_order_id,
-                    self.config.exchange.symbol,
-                )
-                cancel_success, cancel_reason = cancel_result
-                if cancel_success:
-                    logger.info("[平仓] 止盈单取消成功")
-                elif cancel_reason == "already_gone":
-                    logger.info("[平仓] 止盈单已不存在(可能已触发)")
-                else:
-                    logger.warning("[平仓] 取消止盈单失败")
-            except Exception as e:
-                logger.warning(f"[平仓] 取消止盈单异常: {e}")
+        # P0: 若平仓前撤单有失败项, 平仓成功后再补撤一次 (降低孤儿单残留)
+        if failed_cancel_ids:
+            await self._retry_cancel_algo_orders(failed_cancel_ids)
 
         self.position_manager.clear_position()
         # P0-2: 盖平仓时间戳（平仓后冷却门禁，重启可恢复）
         self.position_manager.mark_last_close()
         logger.info(f"[平仓] 平仓完成 - 价格:{price}, 数量:{amount}张")
+
+    async def _cancel_protection_orders_before_close(self) -> List[str]:
+        """P0: 平仓前取消止损/止盈保护单 (already_gone 视为取消成功)。
+
+        Returns:
+            取消失败的算法单 ID 列表 (调用方在平仓成功后补撤)。
+        """
+        pm = self.position_manager
+        protection_ids: List[Tuple[str, str]] = []
+        if pm.stop_order_id:
+            protection_ids.append(("止损", str(pm.stop_order_id)))
+        if pm.take_profit_order_id:
+            protection_ids.append(("止盈", str(pm.take_profit_order_id)))
+
+        failed: List[str] = []
+        for label, algo_id in protection_ids:
+            logger.info(f"[平仓] 取消旧{label}单: {algo_id}")
+            try:
+                cancel_success, cancel_reason = await self._exchange.cancel_algo_order(
+                    algo_id, self.config.exchange.symbol
+                )
+                if cancel_success or cancel_reason == "already_gone":
+                    logger.info(f"[平仓] {label}单取消成功: {algo_id}")
+                else:
+                    logger.warning(
+                        f"[平仓] 取消{label}单失败: {algo_id} ({cancel_reason})"
+                    )
+                    failed.append(algo_id)
+            except Exception as e:
+                logger.warning(f"[平仓] 取消{label}单异常: {algo_id}: {e}")
+                failed.append(algo_id)
+        return failed
+
+    async def _retry_cancel_algo_orders(self, algo_ids: List[str]) -> None:
+        """P0: 平仓前撤单失败的保护单, 平仓成功后补撤一次 (降低孤儿单)。"""
+        for algo_id in algo_ids:
+            try:
+                cancel_success, cancel_reason = await self._exchange.cancel_algo_order(
+                    algo_id, self.config.exchange.symbol
+                )
+                if cancel_success or cancel_reason == "already_gone":
+                    logger.info(f"[平仓] 保护单补撤成功: {algo_id}")
+                else:
+                    logger.critical(
+                        f"[平仓] 保护单补撤仍失败: {algo_id} ({cancel_reason}), "
+                        "需人工检查交易所残留挂单!"
+                    )
+            except Exception as e:
+                logger.critical(f"[平仓] 保护单补撤异常: {algo_id}: {e}, 需人工检查!")
+
+    async def _restore_stop_protection_after_failed_close(
+        self, current_price: float
+    ) -> None:
+        """P0: 平仓失败时重建止损保护 (仓位仍在但保护单已撤)。"""
+        pm = self.position_manager
+        position = pm.position
+        if position is None:
+            return
+        stop_price = pm.last_stop_price or pm.calculate_stop_price_unified(
+            current_price
+        )
+        if stop_price <= 0:
+            logger.critical("[平仓保护] 无法计算止损价且平仓失败, 需人工介入!")
+            return
+        stop_side = "sell" if position.side == "long" else "buy"
+        try:
+            stop_order_id = await self._exchange.create_stop_loss(
+                symbol=self.config.exchange.symbol,
+                side=stop_side,
+                amount=position.amount,
+                stop_price=stop_price,
+            )
+        except Exception as e:
+            logger.critical(f"[平仓保护] 止损保护重建异常: {e}, 需人工介入!")
+            return
+        if stop_order_id:
+            pm.set_stop_order(stop_order_id, stop_price)
+            logger.warning(
+                f"[平仓保护] 止损保护重建成功: {stop_order_id} (止损价={stop_price})"
+            )
+        else:
+            logger.critical("[平仓保护] 止损保护重建失败! 需人工介入检查持仓状态!")
 
     async def cleanup(self) -> None:
         """清理资源"""

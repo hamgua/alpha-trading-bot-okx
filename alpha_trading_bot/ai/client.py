@@ -15,6 +15,7 @@ import copy
 import hashlib
 import importlib
 import logging
+import math
 import os
 import re
 import time
@@ -62,18 +63,44 @@ _signal_distribution: Dict[str, Dict[str, int]] = defaultdict(
 _signal_distribution_lock = asyncio.Lock()
 
 
+# P1 修复: 信号缓存价格分桶 (供 SignalCache._generate_key 使用)
+
+
+def _bucket_price(price: Any) -> float:
+    """价格按 ~0.1% (3位有效数字) 分桶, 作为缓存 key 的价格维度。
+
+    例: 60685.5 / 60700.2 → 60700.0 (同桶, 可命中);
+        60000 与 60700 不同桶。无效/非正价格 → 0.0。
+    """
+    try:
+        p = float(price)
+    except (TypeError, ValueError):
+        return 0.0
+    if p <= 0 or not math.isfinite(p):
+        return 0.0
+    magnitude = math.floor(math.log10(p))
+    return round(p, -(magnitude - 2))
+
+
 class SignalCache:
     """AI信号缓存"""
 
+    # P1 修复: 缓存容量上限 (防长期运行无界增长)
+    MAX_ENTRIES = 256
+
     def __init__(self, ttl_seconds: int = 900):
-        self._cache: Dict[str, Tuple[str, float, float]] = {}
+        # P1 修复: 补全类型标注 (signal, timestamp, confidence, entry_ttl)
+        self._cache: Dict[str, Tuple[str, float, float, int]] = {}
         self._ttl = ttl_seconds
 
     def _generate_key(self, market_data: Dict[str, Any]) -> str:
         """生成缓存键"""
         technical = market_data.get("technical", {})
         key_data = {
-            "price": market_data.get("price", 0),
+            # P1 修复: 价格按 ~0.1% (3位有效数字) 分桶。
+            # 旧 key 含精确价格 → 价格每周期都在变, 15min TTL 缓存
+            # 命中率趋近于零, 缓存形同虚设。
+            "price_bucket": _bucket_price(market_data.get("price", 0)),
             "rsi": technical.get("rsi", 50),
             "trend": technical.get("trend_direction", ""),
             "trend_strength": round(float(technical.get("trend_strength", 0)), 2),
@@ -112,7 +139,21 @@ class SignalCache:
         hold_ttl = 60  # HOLD信号缓存60秒，更快发现新交易机会（原120→60）
         entry_ttl = self._ttl if signal.upper() != "HOLD" else hold_ttl
         self._cache[key] = (signal, time.time(), confidence, entry_ttl)
+        # P1 修复: 容量上限控制 (先淘汰过期项, 仍满则淘汰最旧)
+        if len(self._cache) > self.MAX_ENTRIES:
+            self._evict_overflow()
         logger.debug(f"[AI缓存] 已缓存信号: {signal}, TTL={entry_ttl}s")
+
+    def _evict_overflow(self) -> None:
+        """P1: 淘汰过期条目; 仍满则按写入时间淘汰最旧条目 (FIFO)"""
+        now = time.time()
+        expired = [k for k, v in self._cache.items() if now - v[1] >= v[3]]
+        for k in expired:
+            del self._cache[k]
+        while len(self._cache) >= self.MAX_ENTRIES:
+            oldest_key = min(self._cache.items(), key=lambda item: item[1][1])[0]
+            del self._cache[oldest_key]
+            logger.debug("[AI缓存] 容量超限, 淘汰最旧条目")
 
     def clear(self) -> None:
         """清除缓存"""

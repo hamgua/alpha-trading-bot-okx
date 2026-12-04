@@ -45,7 +45,7 @@ def _make_bot(
         }
     )
     bot._exchange.get_position = AsyncMock(return_value=None)
-    bot._exchange.create_order = AsyncMock(return_value="")
+    bot._exchange.create_order = AsyncMock(return_value="ORD-TEST")
     bot._stop_loss_manager = None
     return bot
 

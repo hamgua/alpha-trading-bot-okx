@@ -73,6 +73,10 @@ class AdaptiveTradingBot:
     集成市场感知、策略选择、风险控制的完整交易系统
     """
 
+    # P1 修复: 周期超时保护 (与 standard 模式同口径) + 在途交易软等待宽限期
+    TRADING_CYCLE_TIMEOUT = 300  # 5分钟
+    TRADE_EXECUTION_GRACE_SECONDS = 120
+
     def __init__(self, config: Optional[Config] = None):
         self.config = config or Config.from_env()
         self._running = False
@@ -99,6 +103,9 @@ class AdaptiveTradingBot:
         self._last_closed_side: str = (
             ""  # 上次被平仓的方向（long/short），用于区分方向冷却
         )
+        # P1 修复: 交易执行中标记 + 后台优化任务引用 (防裸 create_task 被 GC)
+        self._trade_execution_in_progress = False
+        self._background_task: Optional[asyncio.Task] = None
         self._last_position_unrealized_pnl: float = 0.0
         self._last_close_was_profitable: bool = False
         self._last_close_pnl_percent: float = 0.0
@@ -273,6 +280,15 @@ class AdaptiveTradingBot:
             self._position_recovery = PositionRecoveryManager(
                 self._exchange, self.position_manager
             )
+
+            # P0 修复: 启动时无持仓 → 清理交易所侧残留算法单 (孤儿单
+            # 可能由平仓后撤单失败/崩溃遗留, 后续触发可能反向开仓)
+            if not self.position_manager.has_position():
+                try:
+                    await self._position_recovery.cleanup_orphan_algo_orders()
+                except Exception as e:
+                    logger.warning(f"[孤儿单清理] 启动清理失败 (不影响启动): {e}")
+
             self._adaptive_stop_loss = AdaptiveStopLossManager(self._exchange)
 
             from ..ai.client import AIClient
@@ -300,19 +316,78 @@ class AdaptiveTradingBot:
         logger.info("自适应交易机器人 v2.0 启动")
         logger.info("=" * 60)
 
-        # 启动后台优化任务
-        asyncio.create_task(self._background_optimization_task())
+        # P1 修复: 持有后台任务引用 (裸 create_task 可能被事件循环 GC)
+        # + done_callback 显式记录异常 (防静默失败)
+        self._background_task = asyncio.create_task(
+            self._background_optimization_task()
+        )
+        self._background_task.add_done_callback(self._on_background_task_done)
 
         try:
             first_run = True
             while self._running:
-                await self._adaptive_trading_cycle(first_run=first_run)
+                await self._run_cycle_with_timeout(first_run=first_run)
                 first_run = False
 
         except asyncio.CancelledError:
             logger.info("收到停止信号")
         finally:
             await self.cleanup()
+
+    def _on_background_task_done(self, task: "asyncio.Task") -> None:
+        """P1: 后台优化任务异常退出时显式记录 (防静默失败)"""
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(f"[后台优化] 任务异常退出: {exc}")
+
+    async def _run_cycle_with_timeout(self, first_run: bool = False) -> None:
+        """单次周期执行 (P1 修复: 周期超时保护 + 在途交易软等待)。
+
+        与 standard 模式 _trading_cycle 同口径: 超时时若有交易执行在途,
+        不硬取消 (防止开/平仓被中途打断产生裸仓), 无交易在途才硬取消。
+        """
+        task = asyncio.ensure_future(self._adaptive_trading_cycle(first_run=first_run))
+        timed_out = False
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(task), timeout=self.TRADING_CYCLE_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            timed_out = True
+        except Exception as e:
+            logger.error(f"[自适应周期] 周期异常: {e}")
+            logger.exception("详细错误:")
+            return
+
+        if not timed_out:
+            return
+
+        logger.error(
+            f"[自适应周期] 周期超时 ({self.TRADING_CYCLE_TIMEOUT}秒)，结束本周期"
+        )
+        if self._trade_execution_in_progress and not task.done():
+            logger.error("[自适应周期] 交易执行在途 → 软等待完成 (不硬取消)")
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(task), timeout=self.TRADE_EXECUTION_GRACE_SECONDS
+                )
+            except asyncio.TimeoutError:
+                logger.critical(
+                    "[自适应周期] 宽限期后交易执行仍未完成, 任务留在后台继续运行"
+                )
+            except Exception as e:
+                logger.error(f"[自适应周期] 软等待期间周期异常: {e}")
+            return
+
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error(f"[自适应周期] 周期异常: {e}")
 
     async def _adaptive_trading_cycle(self, first_run: bool = False) -> None:
         """
@@ -622,17 +697,22 @@ class AdaptiveTradingBot:
                 return
 
             # 11. 执行交易（传入缓存的规则结果）
-            await self._execute_trade(
-                final_signal["action"],
-                current_price,
-                has_position,
-                position_data,
-                market_data,
-                selected_strategy=selected,
-                cached_rule_result=rule_result,
-                decision_metadata=final_signal.get("metadata"),
-                decision_strategy=final_signal.get("strategy"),
-            )
+            # P1 修复: 标记交易执行在途 (周期超时软等待, 防硬取消裸仓)
+            self._trade_execution_in_progress = True
+            try:
+                await self._execute_trade(
+                    final_signal["action"],
+                    current_price,
+                    has_position,
+                    position_data,
+                    market_data,
+                    selected_strategy=selected,
+                    cached_rule_result=rule_result,
+                    decision_metadata=final_signal.get("metadata"),
+                    decision_strategy=final_signal.get("strategy"),
+                )
+            finally:
+                self._trade_execution_in_progress = False
             # 梦 2026-08-31-profit-long-impl / OC-NEW-8: 记录开仓 attempts / executed
             try:
                 action_attempted = str(final_signal.get("action", ""))
@@ -1804,6 +1884,15 @@ class AdaptiveTradingBot:
     async def cleanup(self) -> None:
         """清理资源"""
         logger.info("清理资源...")
+
+        # P1 修复: 取消后台优化任务 (防退出后任务悬挂/继续写状态)
+        task = self._background_task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
 
         # 保存表现数据
         self.performance_tracker._save_history()

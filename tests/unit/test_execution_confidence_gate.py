@@ -48,7 +48,7 @@ def _make_bot(
     bot.position_manager = PositionManager(config, data_dir=tmp_path)
     bot._exchange = MagicMock()
     bot._exchange.get_balance = AsyncMock(return_value=1000.0)
-    bot._exchange.create_order = AsyncMock(return_value="")
+    bot._exchange.create_order = AsyncMock(return_value="ORD-TEST")
     bot._stop_loss_manager = None
     return bot
 

@@ -63,6 +63,51 @@ class PositionRecoveryManager:
         except Exception as e:
             logger.error(f"[状态验证] 获取持仓失败: {e}")
 
+    async def cleanup_orphan_algo_orders(self) -> int:
+        """P0: 取消交易所侧残留的算法单（孤儿单）。
+
+        保护单（止损/止盈）只应随持仓存在；当本地无持仓时，交易所侧任何
+        未触发的算法单都必然是孤儿（如平仓后取消失败、旧平仓顺序窗口崩溃
+        遗留）。孤儿单后续触发可能反向开仓，统一取消。
+
+        Returns:
+            成功取消的孤儿单数量。
+        """
+        symbol = getattr(self._exchange, "symbol", "")
+        try:
+            algo_orders = await self._exchange.get_algo_orders(symbol)
+        except Exception as e:
+            logger.warning(f"[孤儿单清理] 查询算法单失败: {e}")
+            return 0
+
+        cancelled = 0
+        for order in algo_orders or []:
+            info = order.get("info", {}) if isinstance(order, dict) else {}
+            algo_id = str(
+                info.get("algoId")
+                or order.get("id")
+                or order.get("algoId")
+                or ""
+            )
+            if not algo_id:
+                continue
+            try:
+                result = await self._exchange.cancel_algo_order(algo_id, symbol)
+                success, reason = self._normalize_cancel_result(result)
+                if success or reason == "already_gone":
+                    cancelled += 1
+                    logger.info(f"[孤儿单清理] 已取消残留算法单: {algo_id}")
+                else:
+                    logger.warning(
+                        f"[孤儿单清理] 取消残留算法单失败: {algo_id} ({reason})"
+                    )
+            except Exception as e:
+                logger.warning(f"[孤儿单清理] 取消残留算法单异常: {algo_id}: {e}")
+
+        if cancelled:
+            logger.warning(f"[孤儿单清理] 共取消 {cancelled} 张残留算法单")
+        return cancelled
+
     async def cancel_stop_loss_before_close(self) -> None:
         """平仓前取消现有止损单"""
         await self.cancel_protection_orders_before_close()
