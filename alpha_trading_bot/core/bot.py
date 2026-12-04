@@ -2001,6 +2001,21 @@ class TradingBot:
             )
             return None
 
+        # 2026-12-04: 高波动禁开门禁——与主通道 MAX_TRADE_ATR_PERCENT 口径对齐。
+        # 20 种子蒙特卡洛模拟 (scripts/simulate_rule_fluctuations.py): 高波动场景
+        # 趋势通道触发 213 次, 多/空扫损率 72%/65%、均 MAE -2.5%; 其余场景
+        # (实盘摆动点止损口径) 扫损率 ≤10%。0=关闭 (一键回滚)。
+        max_atr = cfg.trend_follow_max_atr_percent
+        if max_atr > 0 and atr_percent > max_atr:
+            self._throttled_skip_log(
+                "trend_atr_block",
+                8,
+                "[趋势跟踪] 跳过(ATR%%=%.2f%% > %.2f%% 高波动禁开, 对齐主通道口径)",
+                atr_percent * 100,
+                max_atr * 100,
+            )
+            return None
+
         high_history = market_data.get("high_history") or []
         low_history = market_data.get("low_history") or []
         if len(high_history) < 24 or len(low_history) < 24:

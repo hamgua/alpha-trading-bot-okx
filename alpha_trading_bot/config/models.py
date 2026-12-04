@@ -224,6 +224,12 @@ class TradingConfig:
     trend_follow_long_rsi_ceil: float = 70.0  # RSI(1h) > 此值禁多 (防末端追多)
     trend_follow_stop_atr_buffer: float = 0.5  # 止损 = 24h 摆动点 ± 0.5×ATR(1h)
     trend_follow_max_stop_pct: float = 0.025  # 止损距离上限 2.5%
+    # 2026-12-04: 高波动禁开门禁 (0=关闭回滚)。20 种子蒙特卡洛模拟
+    # (scripts/simulate_rule_fluctuations.py): 高波动场景趋势通道触发 213 次,
+    # 多/空扫损率 72%/65%、均 MAE -2.5%; 其余场景 (实盘摆动点止损口径)
+    # 扫损率 ≤10%。与主通道 MAX_TRADE_ATR_PERCENT=0.0055 口径对齐——
+    # 主通道高波动早已禁开, 趋势独立通道此前无此防线。
+    trend_follow_max_atr_percent: float = 0.0055
     trend_follow_safety_tp_r: float = 10.0  # 10R 安全止盈 (正常由追踪止损离场)
     trend_follow_daily_limit: int = 1  # 每方向每日最多触发次数
     trend_follow_position_factor: float = 0.5  # 半仓
@@ -447,6 +453,11 @@ class TradingConfig:
             errors.append(
                 f"trend_follow_max_stop_pct ({self.trend_follow_max_stop_pct}) "
                 "不在有效范围 (0-0.1]"
+            )
+        if not 0 <= self.trend_follow_max_atr_percent <= 0.1:
+            errors.append(
+                f"trend_follow_max_atr_percent ({self.trend_follow_max_atr_percent}) "
+                "不在有效范围 [0-0.1] (0=关闭)"
             )
         if self.trend_follow_safety_tp_r < 1:
             errors.append(
@@ -996,6 +1007,9 @@ class Config:
                 ),
                 trend_follow_max_stop_pct=float(
                     os.getenv("TREND_FOLLOW_MAX_STOP_PCT", "0.025")
+                ),
+                trend_follow_max_atr_percent=float(
+                    os.getenv("TREND_FOLLOW_MAX_ATR_PERCENT", "0.0055")
                 ),
                 trend_follow_safety_tp_r=float(
                     os.getenv("TREND_FOLLOW_SAFETY_TP_R", "10.0")
