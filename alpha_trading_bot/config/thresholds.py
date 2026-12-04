@@ -869,6 +869,9 @@ EXTREME_OVERSOLD_RSI_MAX = 10.0
 ADAPTIVE_BUY_RELIEF_ENABLED = (
     os.getenv("ADAPTIVE_BUY_RELIEF_ENABLED", "false").lower() == "true"
 )
+# 2026-12-04: 实盘 .env 已调为 0.70——12-01/02 回放证实 0.75 阈值下
+# can_buy=True 最高置信度仅 73.33%, B1 犹豫带放宽两日 0 触发 (空转)。
+# 代码默认保持 0.75 保守值, 生产由环境变量覆盖。
 ADAPTIVE_BUY_RELIEF_MIN_BUY_CONFIDENCE = float(
     os.getenv("ADAPTIVE_BUY_RELIEF_MIN_BUY_CONFIDENCE", "0.75")
 )

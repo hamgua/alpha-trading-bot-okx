@@ -630,10 +630,20 @@ class AdaptiveBuyCondition:
         if rsi > 52:
             base_confidence -= 0.10
 
+        mode_passed = passed >= 2 and consecutive_up >= 2
+
         final_confidence = max(min(base_confidence + pass_rate * 0.05, 0.95), 0.52)
+        # 2026-12-04: 未通过检查时置信度打折——12-01/02 回放显示 trend_confirmation
+        # 在 281 次评估中被选中 130 次, 失败原因集中在"连续0/1上涨"; 其未通过
+        # 置信度 (base 0.62 + 加分项 ≈ 71.67%) 仍为全场最高, 持续霸占
+        # _select_best_mode, 掩盖震荡/阴跌市更贴合的 pullback_buy/breakout 模式。
+        # 该置信度仅被模式排序与审计日志消费 (integrator 翻转路径只使用
+        # can_buy=True 的结果), 打折对开仓路径零回归。
+        if not mode_passed:
+            final_confidence *= 0.7
 
         return {
-            "passed": passed >= 2 and consecutive_up >= 2,
+            "passed": mode_passed,
             "confidence": final_confidence,
             "checks": checks,
             "pass_rate": pass_rate,
