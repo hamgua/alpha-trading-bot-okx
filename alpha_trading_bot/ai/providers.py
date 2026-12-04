@@ -32,13 +32,16 @@ PROVIDERS = {
         "base_url": "https://api.minimaxi.com/v1/chat/completions",
         "model": "MiniMax-M2.7",
     },
-    # 自建 Qwen3.8-27B (ninfer 部署，OpenAI 兼容接口)，默认替代 deepseek 使用
+    # 自建 Qwen4-35B-A3B-FP8 (ninfer 部署，OpenAI 兼容接口)，默认替代 deepseek 使用
     # 2026-10-04 起走反向代理域名（原直连 140.206.177.114:16078 有 TCP 挂起问题）
+    # 2026-12-04: 模型 qwen3.8-27b → qwen4-35b-a3b-fp8 (地址不变);
+    # API key 环境变量更名 QWEN38_API_KEY → NINFER_API_KEY (自建服务命名,
+    # 旧名仍兼容回退)。provider ID 保持 qwen38 不变 (引用面太广)。
     # 注意: 模型默认开启思考模式 (reasoning_content)，max_tokens 需按推理模型处理
-    # 注意: 新端点校验 API key，QWEN38_API_KEY 必须配置真实 key（占位 sk-anything 会被拒）
+    # 注意: 新端点校验 API key，NINFER_API_KEY 必须配置真实 key（占位 sk-anything 会被拒）
     "qwen38": {
         "base_url": "https://test-qwen38-27b.xxfcloud.com/v1/chat/completions",
-        "model": "qwen3.8-27b",
+        "model": "qwen4-35b-a3b-fp8",
     },
 }
 

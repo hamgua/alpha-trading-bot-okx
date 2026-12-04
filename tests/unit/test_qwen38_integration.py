@@ -1,4 +1,8 @@
-"""qwen38 (自建 Qwen3.8-27B, ninfer) 接入与契约测试。"""
+"""qwen38 (自建 ninfer 服务, 当前模型 qwen4-35b-a3b-fp8) 接入与契约测试。
+
+2026-12-04: 模型 qwen3.8-27b → qwen4-35b-a3b-fp8 (地址不变);
+API key 环境变量 QWEN38_API_KEY → NINFER_API_KEY (旧名兼容回退)。
+"""
 
 import pytest
 
@@ -14,7 +18,7 @@ def test_provider_registry_contains_qwen38() -> None:
     assert config["base_url"] == (
         "https://test-qwen38-27b.xxfcloud.com/v1/chat/completions"
     )
-    assert config["model"] == "qwen3.8-27b"
+    assert config["model"] == "qwen4-35b-a3b-fp8"
 
 
 def test_ai_config_includes_qwen38_provider() -> None:
@@ -25,7 +29,8 @@ def test_ai_config_includes_qwen38_provider() -> None:
 def test_qwen38_api_key_defaults_to_placeholder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ninfer 服务不校验 key，未配置时默认占位 sk-anything。"""
+    """新旧环境变量均未配置时默认占位 sk-anything。"""
+    monkeypatch.delenv("NINFER_API_KEY", raising=False)
     monkeypatch.delenv("QWEN38_API_KEY", raising=False)
 
     config = AIConfig.from_env()
@@ -33,10 +38,23 @@ def test_qwen38_api_key_defaults_to_placeholder(
     assert config.api_keys["qwen38"] == "sk-anything"
 
 
-def test_qwen38_api_key_override(
+def test_qwen38_api_key_ninfer_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """显式配置 QWEN38_API_KEY 时优先生效。"""
+    """2026-12-04: NINFER_API_KEY (自建服务命名) 优先生效。"""
+    monkeypatch.setenv("NINFER_API_KEY", "sk-ninfer")
+    monkeypatch.setenv("QWEN38_API_KEY", "sk-old")
+
+    config = AIConfig.from_env()
+
+    assert config.api_keys["qwen38"] == "sk-ninfer"
+
+
+def test_qwen38_api_key_legacy_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """旧名 QWEN38_API_KEY 兼容回退 (存量部署零改动)。"""
+    monkeypatch.delenv("NINFER_API_KEY", raising=False)
     monkeypatch.setenv("QWEN38_API_KEY", "sk-custom")
 
     config = AIConfig.from_env()
@@ -51,7 +69,7 @@ def test_ai_config_accepts_qwen38_in_fusion(
     monkeypatch.setenv("AI_MODE", "fusion")
     monkeypatch.setenv("AI_FUSION_PROVIDERS", "qwen38,kimi")
     monkeypatch.setenv("AI_FUSION_WEIGHTS", "qwen38:0.7")
-    monkeypatch.setenv("QWEN38_API_KEY", "sk-anything")
+    monkeypatch.setenv("NINFER_API_KEY", "sk-anything")
 
     config = AIConfig.from_env()
 

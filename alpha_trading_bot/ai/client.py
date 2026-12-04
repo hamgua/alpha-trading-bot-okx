@@ -829,7 +829,7 @@ class AIClient:
             "max_tokens": 100,
         }
 
-        # MiniMax / DeepSeek / Qwen3.8-27B 使用推理模型，思考过程长，需要更多 output tokens
+        # MiniMax / DeepSeek / 自建 ninfer (Qwen4 系) 使用推理模型，思考过程长，需要更多 output tokens
         # DeepSeek Thinking Mode 的 max_tokens 包含 CoT（链式思考）部分
         # 原800tokens导致reasoning消耗完全部配额，content为空 → 默认hold
         # 2026-11: qwen38 3000→8000 (11-19/11-21 两次截断降级: content 为空
