@@ -94,7 +94,9 @@ async def test_multi_ord_types_merged_and_deduped(monkeypatch: Any) -> None:
     inst._get_raw_executor = lambda: executor
 
     out = await inst.get_algo_order_history(
-        "BTC/USDT:USDT", ord_types=["conditional", "trigger", "move_order_stop"]
+        "BTC/USDT:USDT",
+        algo_id="ALGO-1",  # 2026-12-07: OKX 要求 algoId/state 必填其一, 无参调用已直接拒绝
+        ord_types=["conditional", "trigger", "move_order_stop"],
     )
     ids = [o["id"] for o in out]
     assert ids == ["A", "B", "C", "D"]
@@ -131,7 +133,9 @@ async def test_one_ord_type_failure_does_not_block_others(monkeypatch: Any) -> N
     inst._get_raw_executor = lambda: executor
 
     out = await inst.get_algo_order_history(
-        "BTC/USDT:USDT", ord_types=["conditional", "trigger", "move_order_stop"]
+        "BTC/USDT:USDT",
+        algo_id="ALGO-1",  # 2026-12-07: OKX 要求 algoId/state 必填其一, 无参调用已直接拒绝
+        ord_types=["conditional", "trigger", "move_order_stop"],
     )
     ids = [o["id"] for o in out]
     assert "conditional-x" in ids

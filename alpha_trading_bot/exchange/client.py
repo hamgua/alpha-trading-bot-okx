@@ -500,12 +500,28 @@ class ExchangeClient:
         algo_id: str = "",
         limit: int = 20,
         ord_types: Optional[list] = None,
+        state: str = "",
     ) -> list:
         """获取算法订单历史（用于确认止损/止盈触发）。
 
         默认查询 conditional 类型，但追踪止损/触发单的 ordType 可能是
         trigger / move_order_stop。传入 ord_types 可一键合并查询多类。
+
+        2026-12-07 修复 (OKX 50015 根因): /trade/orders-algo-history 要求
+        algoId 与 state 必填且只能填其一 (state 有效值: effective /
+        canceled / order_failed)。旧实现两者皆空时仍逐 ordType 发请求,
+        每次必现 50015 "Either parameter algoId or state is required"
+        (12-05~12-07 日志 7 次 ERROR + 21 次 WARNING, 保护单归因永远
+        回退启发式)。现在两者皆空时直接返回空列表, 不再发注定失败的请求。
+        注意: 该接口无法按 state 枚举 filled 单, 需要"最近成交价"的场景
+        请改用 get_trade_bills (精确 fillPx + realizedPnl + fee)。
         """
+        if not algo_id and not state:
+            logger.warning(
+                "[算法订单查询] algoId 与 state 至少需填其一 (OKX 50015 要求), "
+                "跳过查询; 如需最近成交明细请使用 get_trade_bills"
+            )
+            return []
         if ord_types is None:
             ord_types = ["conditional"]
 
@@ -531,6 +547,8 @@ class ExchangeClient:
                 }
                 if algo_id:
                     params["algoId"] = algo_id
+                elif state:
+                    params["state"] = state
                 algo_orders = await self._get_raw_executor().call(
                     "private_get_trade_orders_algo_history",
                     "privateGetTradeOrdersAlgoHistory",

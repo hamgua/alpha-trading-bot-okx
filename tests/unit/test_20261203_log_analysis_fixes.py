@@ -134,8 +134,13 @@ async def test_attribution_fuzzy_match_rebuilt_stop(
     tmp_path: Path,
 ) -> None:
     """12-02 00:28 实例: 棘轮重建止损单 (新 ID) 触发平仓, 但归因只追
-    原始 ID → "未知保护单"。修复: 追踪 ID 无 filled 时全量扫描,
-    触发价与本地止损价 ±0.5% 内模糊命中。
+    原始 ID → "未知保护单"。修复: 追踪 ID 无 filled 时模糊匹配,
+    成交价与本地止损价 ±0.5% 内命中。
+
+    2026-12-07: 旧实现用 get_algo_order_history(algo_id="") 全量扫描,
+    但 OKX 该接口要求 algoId/state 必填其一且 state 无法枚举 filled 单
+    (12-05~12-07 日志永远 50015)。兜底改用成交账单 (/trade/bills) 的
+    平仓方向 fillPx 模糊匹配 (精确到真实成交价)。
     """
     bot = _make_bot(tmp_path)
     pm = bot.position_manager
@@ -143,23 +148,23 @@ async def test_attribution_fuzzy_match_rebuilt_stop(
     pm.set_stop_order("SL_OLD", 60712.7)
     pm._last_take_profit_price = 76251.87  # 私有属性, 测试直设 (无公开 setter)
 
-    def _history(symbol: str, algo_id: str = "", limit: int = 20, **kw):
-        if algo_id:
-            # 追踪的旧 ID 仍是 effective (交易所状态同步问题)
-            return [{"info": {"state": "effective"}}]
-        # 全量扫描: 重建止损单已成交, 触发价 ≈ 本地止损价
-        return [
+    # 追踪的旧 ID 仍是 effective (交易所状态同步问题)
+    bot._exchange.get_algo_order_history = AsyncMock(
+        return_value=[{"info": {"state": "effective"}}]
+    )
+    # 重建止损单触发的平仓成交 (sell, 成交价 ≈ 本地止损价)
+    now_ms = int(time.time() * 1000)
+    bot._exchange.get_trade_bills = AsyncMock(
+        return_value=[
             {
-                "id": "SL_NEW",
-                "info": {
-                    "state": "filled",
-                    "slTriggerPx": "60713.0",
-                    "avgPx": "60711.5",
-                },
-            }
+                "side": "sell",
+                "ts": str(now_ms + 1_000),
+                "fillPx": "60713.0",
+                "realizedPnl": "-0.003",
+                "fee": "-0.001",
+            },
         ]
-
-    bot._exchange.get_algo_order_history = AsyncMock(side_effect=_history)
+    )
 
     result = await bot._query_protection_fill_attribution("SL_OLD", None)
 

@@ -31,6 +31,14 @@ class Position:
     origin: str = ""
 
 
+def _to_float(value: Any, default: float = 0.0) -> float:
+    """安全转 float (交易所字段可能为 str/None)。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class PositionManager:
     """仓位管理器（支持持久化）"""
 
@@ -430,8 +438,16 @@ class PositionManager:
             "amount": self._position.amount,
             "entry_price": self._entry_price,
             "unrealized_pnl": self._position.unrealized_pnl,
+            # 2026-12-07 修复: 盈亏百分比区分方向 —— 旧实现对 short 恒为
+            # (现价-入场)/入场, 12-05 空单浮盈时日志/AI prompt 显示 -3.5%~-12.5%
+            # (账户实际浮盈 +0.18~+0.64 USDT), 符号反向误导 AI 平仓决策。
+            # 与 get_position_health 同口径。
             "pnl_percent": (
-                (current_price - self._entry_price) / self._entry_price * 100
+                (
+                    (self._entry_price - current_price) / self._entry_price * 100
+                    if self._position.side == "short"
+                    else (current_price - self._entry_price) / self._entry_price * 100
+                )
                 if self._entry_price > 0 and current_price > 0
                 else 0.0
             ),
@@ -479,6 +495,10 @@ class PositionManager:
                 side=side,
                 amount=live_amount,
                 entry_price=position_data["entry_price"],
+                # 2026-12-07 修复: 回填交易所未实现盈亏 —— 旧实现丢弃
+                # account_service 返回的 unrealized_pnl, [持仓状态] 日志恒显
+                # "0.00 USDT" 且 AI prompt 拿到假值 (12-05~12-07 日志实例)。
+                unrealized_pnl=_to_float(position_data.get("unrealized_pnl")),
                 # 2026-11-26 P0-2: 保留开仓来源 (交易所侧不感知 origin)
                 origin=self._position_origin,
             )

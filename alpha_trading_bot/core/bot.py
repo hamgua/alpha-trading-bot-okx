@@ -1344,9 +1344,15 @@ class TradingBot:
 
         # 2026-12-03 P1 修复 (12-02 00:28 归因盲区): 追踪的止损/止盈单 ID
         # 无 filled 记录时 (如棘轮/追踪止损重建止损单, 触发的是新 ID;
-        # 或交易所状态同步滞后旧 ID 仍显示 effective), 回退全量扫描
-        # (不带 ID 过滤), 找触发/成交价与本地记录止损/止盈价 ±0.5% 内
-        # 的 state=filled 保护单, 修复归因永久"未知保护单"。
+        # 或交易所状态同步滞后旧 ID 仍显示 effective), 回退全量扫描,
+        # 找触发/成交价与本地记录止损/止盈价 ±0.5% 内的保护单成交。
+        # 2026-12-07 修复: 旧实现用 get_algo_order_history(algo_id="") 全量
+        # 扫描 —— 但 OKX 该接口要求 algoId/state 必填其一, 且 state 无法
+        # 枚举 filled 单 (官方文档有效值仅 effective/canceled/order_failed),
+        # 此路径永远 50015 失败 → 归因永久"未知保护单"。改用成交账单
+        # (/trade/bills, 已在 _record_realized_pnl_from_bills 验证可用):
+        # 取开仓以来的平仓方向成交, fillPx 与本地止损/止盈价 ±0.5% 匹配,
+        # 精确到真实成交价 (优于算法单触发价)。
         ref_pairs: List[Tuple[float, str]] = []
         _pm = self.position_manager
         if _pm.last_stop_price > 0:
@@ -1355,39 +1361,47 @@ class TradingBot:
             ref_pairs.append((_pm.last_take_profit_price, "止盈单"))
         if ref_pairs and (stop_order_id or tp_order_id):
             try:
-                history = await self._exchange.get_algo_order_history(
-                    symbol, algo_id="", limit=20, ord_types=ord_types
-                )
-                for order in history or []:
-                    info = order.get("info") or {}
-                    if str(info.get("state") or "").lower() != "filled":
-                        continue
-                    cand_px = 0.0
-                    for key in ("actualPx", "avgPx", "slTriggerPx", "tpTriggerPx"):
-                        try:
-                            cand_px = max(cand_px, float(info.get(key) or 0))
-                        except (TypeError, ValueError):
+                pos = _pm.position
+                if pos is None:
+                    return None
+                close_side = "sell" if pos.side == "long" else "buy"
+                entry_ts = 0
+                if _pm.entry_time:
+                    try:
+                        entry_ts = int(
+                            datetime.fromisoformat(_pm.entry_time).timestamp() * 1000
+                        )
+                    except ValueError:
+                        entry_ts = 0
+                bills = await self._exchange.get_trade_bills(symbol, limit=20)
+                for bill in bills or []:
+                    try:
+                        if str(bill.get("side") or "") != close_side:
                             continue
+                        ts = int(bill.get("ts") or 0)
+                        if entry_ts and ts < entry_ts:
+                            continue
+                        cand_px = float(bill.get("fillPx") or 0)
+                    except (TypeError, ValueError):
+                        continue
                     if cand_px <= 0:
                         continue
                     for ref_px, kind in ref_pairs:
                         if abs(cand_px - ref_px) / ref_px <= 0.005:
                             logger.info(
-                                "[保护单归因] 追踪ID无filled, 全量扫描模糊命中 %s "
-                                "(algoId=%s, 触发/成交 %.1f ≈ 本地 %s %.1f)",
+                                "[保护单归因] 追踪ID无filled, 成交账单模糊命中 %s "
+                                "(成交价 %.1f ≈ 本地 %s %.1f)",
                                 kind,
-                                order.get("id"),
                                 cand_px,
                                 kind,
                                 ref_px,
                             )
                             return (
-                                f"{kind} (algoId={order.get('id')} 模糊匹配, "
-                                f"触发/成交 {cand_px:.1f})",
+                                f"{kind} (成交价 {cand_px:.1f}, 账单模糊匹配)",
                                 cand_px,
                             )
             except Exception as e:
-                logger.info("[保护单归因] 模糊匹配查询失败 → 回退启发式: %s", e)
+                logger.info("[保护单归因] 账单模糊匹配查询失败 → 回退启发式: %s", e)
         if not found_states:
             logger.info(
                 "[保护单归因] 未查到交易所算法单状态 (止损单=%s, 止盈单=%s, "
@@ -1804,19 +1818,31 @@ class TradingBot:
         # ① HTF(4h) 上涨中开空 = 逆趋势 (12-01 11:46 实例: HTF=bullish,
         #    结构=bullish, 开空后必被扫; 趋势通道已有 P1-7 对齐检查,
         #    高潮通道此前没有)。数据不足 fail-open (与趋势通道同口径)。
+        #    2026-12-07 修复: 双口径交叉验证 —— AI 层 market_structure_htf
+        #    (integrate 周期已算好, 即 [市场结构] 日志打印值) 与 bot 内
+        #    SMA10/20 变体任一判上涨即拦截。背景: 12-06/12-07 三笔高潮空单
+        #    均在 HTF(4h)=bullish 下被 SMA 判 sideways 放行后亏损; 而 swings
+        #    分析器在单调行情下返回 unknown, 单口径替换反而弱化门禁。
+        #    高潮做空为逆势通道, 宁可误拦不可误放。
         # ② R/R 计算器止损 = 摆动高点+0.5×ATR, 可能仅距入场 0.51%
         #    (12-01 11:46: 止损 60878.9 / 入场 60576.2) → 强趋势中必被扫损;
         #    低于 min_stop_pct 时放弃本轮 (下周期可再评估)。
         if cfg.climax_short_require_htf:
-            htf = self._htf_trend_direction(market_data.get("price_history") or [])
-            if htf == "unknown":
+            htf_ai = str(market_data.get("market_structure_htf") or "").lower()
+            htf_sma = self._htf_trend_direction(market_data.get("price_history") or [])
+            if htf_ai in ("up", "bullish") or htf_sma == "up":
+                logger.info(
+                    "[高潮做空] 技术条件满足但 HTF(4h) 上涨 (AI层=%s, SMA=%s, "
+                    "逆趋势) → 跳过",
+                    htf_ai or "n/a",
+                    htf_sma,
+                )
+                return None
+            if htf_ai == "unknown" and htf_sma == "unknown":
                 logger.warning(
-                    "[高潮做空] HTF 对齐检查数据不足 (需 ≥84 根 1h 收盘), "
+                    "[高潮做空] HTF 对齐检查数据不足 (AI层与SMA均无法判定 4h 结构), "
                     "本轮放行 (其余门禁仍生效)"
                 )
-            elif htf == "up":
-                logger.info("[高潮做空] 技术条件满足但 HTF(4h)=上涨 (逆趋势) → 跳过")
-                return None
         stop_price = short_rr_result.stop_loss_price
         if stop_price > 0:
             stop_dist = (stop_price - current_price) / current_price
