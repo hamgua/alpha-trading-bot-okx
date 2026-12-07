@@ -44,7 +44,7 @@ PROVIDERS = {
     # 注意: 模型默认开启思考模式 (reasoning_content)，max_tokens 需按推理模型处理
     # 注意: 新端点校验 API key，QWEN_SELF_BUILT_API_KEY 必须配置真实 key（占位 sk-anything 会被拒）
     "qwen_self_built": {
-        "base_url": "https://test-qwen38-27b.xxfcloud.com/v1/chat/completions",
+        "base_url": "https://test-models.xxfcloud.com/v1/chat/completions",
         "model": "qwen4-35b-a3b-fp8",
         # 2026-12-05: 日志展示名 (提供商ID → 部署标识:模型名),
         # [AI请求]/[AI响应] 日志附带, 便于多环境/多模型对照归因
