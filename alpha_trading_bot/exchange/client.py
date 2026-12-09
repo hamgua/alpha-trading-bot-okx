@@ -197,6 +197,10 @@ class ExchangeClient:
         """获取可用USDT余额"""
         return await self._account_service.get_balance()
 
+    async def get_equity(self) -> float:
+        """获取账户USDT总权益（含保证金与未实现盈亏）"""
+        return await self._account_service.get_equity()
+
     async def get_position(self) -> Optional[Dict[str, Any]]:
         """获取当前持仓"""
         return await self._account_service.get_position()

@@ -718,10 +718,19 @@ class TradingBot:
     async def _check_drawdown(self) -> None:
         """周期内回撤总闸检查（P1）：只拦新开仓，不影响已持仓管理。
 
-        余额获取失败时跳过本轮（不中断周期、不误停机）。
+        优先使用账户总权益 get_equity()（含保证金与未实现盈亏），避免开仓占用
+        保证金导致可用余额 availEq 下降而误触 30% 回撤停机。未实现 get_equity
+        的旧测试替身或 Mock 时兼容回退 get_balance()。
+        权益获取失败时跳过本轮（不中断周期、不误停机）。
         """
         try:
-            equity = await self._exchange.get_balance()
+            import inspect
+
+            get_equity_fn = getattr(self._exchange, "get_equity", None)
+            if callable(get_equity_fn) and inspect.iscoroutinefunction(get_equity_fn):
+                equity = await get_equity_fn()
+            else:
+                equity = await self._exchange.get_balance()
             self._drawdown_status = self._drawdown_guard.check(equity)
         except Exception as e:
             logger.warning(

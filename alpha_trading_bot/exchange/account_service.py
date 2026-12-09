@@ -49,6 +49,30 @@ class AccountService:
             logger.error(f"获取余额失败: {e}")
             return 0.0
 
+    async def get_equity(self) -> float:
+        """获取账户USDT总权益（含占用保证金与未实现盈亏，供回撤总闸使用）。
+
+        区别于 get_balance()（仅返回可用余额 availEq）：开仓占用保证金会导致
+        availEq 骤降，若直接用于回撤计算会误触发 30% 回撤停机。
+        """
+        try:
+            method = get_callable(
+                self.exchange,
+                "private_get_account_balance",
+                "privateGetAccountBalance",
+            )
+            if method is not None:
+                usdt_equity = await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: self._get_okx_usdt_equity(method({"ccy": "USDT"}))
+                )
+            else:
+                raise RuntimeError("OKX raw account balance endpoint is unavailable")
+            logger.debug(f"账户USDT总权益: {usdt_equity}")
+            return float(usdt_equity)
+        except Exception as e:
+            logger.error(f"获取账户总权益失败: {e}")
+            return 0.0
+
     @staticmethod
     def _get_okx_usdt_balance(response: Dict[str, Any]) -> float:
         ensure_okx_success(response, "account balance")
@@ -61,6 +85,28 @@ class AccountService:
                             detail.get("availBal"), to_float(detail.get("cashBal"))
                         ),
                     )
+        return 0.0
+
+    @staticmethod
+    def _get_okx_usdt_equity(response: Dict[str, Any]) -> float:
+        ensure_okx_success(response, "account balance")
+        for account in response.get("data") or []:
+            for detail in account.get("details") or []:
+                if detail.get("ccy") == "USDT":
+                    # eq = 币种总权益（cashBal + upl + 冻结保证金）；缺失时依次回退
+                    eq = to_float(detail.get("eq"), 0.0)
+                    if eq > 0:
+                        return eq
+                    cash_bal = to_float(detail.get("cashBal"), 0.0)
+                    if cash_bal > 0:
+                        return cash_bal + to_float(detail.get("upl"), 0.0)
+                    return to_float(
+                        detail.get("availEq"),
+                        to_float(detail.get("availBal"), 0.0),
+                    )
+            total_eq = to_float(account.get("totalEq"), 0.0)
+            if total_eq > 0:
+                return total_eq
         return 0.0
 
     async def get_position_with_retry(

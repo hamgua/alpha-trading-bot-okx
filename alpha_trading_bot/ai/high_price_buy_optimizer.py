@@ -24,8 +24,8 @@ logger = logging.getLogger(__name__)
 class HighPriceBuyConfig:
     """高位买入优化配置"""
 
-    price_position_threshold_low: float = 0.35
-    price_position_threshold_mid: float = 0.55
+    price_position_threshold_low: float = 0.55
+    price_position_threshold_mid: float = 0.65
     price_position_threshold_high: float = 0.70
 
     # 价格水平划分
@@ -33,7 +33,7 @@ class HighPriceBuyConfig:
     price_level_high_threshold: float = 0.90  # 0.85→0.90，放宽高位判定
 
     # RSI阈值 - 牛市中大幅放宽
-    rsi_threshold_low: float = 50  # 低价位RSI上限
+    rsi_threshold_low: float = 62  # 低价位RSI上限（避免上涨趋势回踩50-62误扣）
     rsi_threshold_mid: float = 60  # 中价位RSI上限：牛市中放宽
     rsi_threshold_high: float = 70  # 高价位RSI上限：牛市中大幅放宽
 
@@ -63,9 +63,7 @@ class HighPriceBuyConfig:
         for field_name in ("integrated_confidence_floor",):
             value = getattr(self, field_name)
             if not (0.0 <= value <= 1.0) or value != value:  # NaN 检查
-                raise ValueError(
-                    f"{field_name} 必须在 [0, 1] 区间内，实际值 {value}"
-                )
+                raise ValueError(f"{field_name} 必须在 [0, 1] 区间内，实际值 {value}")
 
 
 @dataclass
@@ -107,9 +105,9 @@ class HighPriceBuyOptimizer:
 
         logger.info(
             f"[高位买入优化器] 初始化完成: "
-            f"价格位置阈值={self.config.price_position_threshold_low}/"
-            f"{self.config.price_position_threshold_mid}/"
-            f"{self.config.price_position_threshold_high}%"
+            f"价格位置阈值={self.config.price_position_threshold_low * 100:.0f}%/"
+            f"{self.config.price_position_threshold_mid * 100:.0f}%/"
+            f"{self.config.price_position_threshold_high * 100:.0f}%"
         )
 
     def optimize_high_price_buy(
@@ -194,16 +192,21 @@ class HighPriceBuyOptimizer:
                 )
                 adjustment_reason += f"高位警告: 置信度降低{10 * penalty_factor:.0f}%; "
 
-        # 6.2 价格位置检查 (HOLD信号跳过惩罚)
+        # 6.2 价格位置检查 (HOLD信号跳过惩罚; level="low" 已处于低位区间不再惩罚位置偏高)
         if (
             not is_hold_signal
+            and price_level != "low"
             and price_position >= thresholds["price_position_threshold"]
         ):
             adjusted_confidence = max(
                 adjusted_confidence - (0.15 * penalty_factor),
                 self.config.integrated_confidence_floor,
             )
-            adjustment_reason += f"价格位置过高({price_position:.1f}%>{thresholds['price_position_threshold']}%): 置信度降低{15 * penalty_factor:.0f}%; "
+            adjustment_reason += (
+                f"价格位置过高({price_position * 100:.1f}%>"
+                f"{thresholds['price_position_threshold'] * 100:.1f}%): "
+                f"置信度降低{15 * penalty_factor:.0f}%; "
+            )
             penalty_applied = True
 
         # 6.3 RSI检查 - 渐进式惩罚 (HOLD信号跳过惩罚)

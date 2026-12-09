@@ -61,6 +61,19 @@ def calculate_all_indicators(
     result["trend_direction"] = trend["direction"]
     result["trend_strength"] = trend["strength"]
 
+    # 价格位置 (0.0~1.0): 当前收盘价在近24h/近期高低区间中的相对位置
+    # 供 AdaptiveBuyCondition / HighPriceBuyOptimizer / INTEGRATOR 使用
+    if highs and lows and closes:
+        window_high = max(highs[-24:]) if len(highs) >= 24 else max(highs)
+        window_low = min(lows[-24:]) if len(lows) >= 24 else min(lows)
+        if window_high > window_low:
+            pos = (closes[-1] - window_low) / (window_high - window_low)
+            result["price_position"] = max(0.0, min(1.0, pos))
+        else:
+            result["price_position"] = 0.5
+    else:
+        result["price_position"] = 0.5
+
     # 添加状态描述
     if result["rsi"] < 30:
         result["rsi_state"] = "oversold"

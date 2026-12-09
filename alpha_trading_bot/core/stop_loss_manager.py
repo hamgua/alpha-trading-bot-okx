@@ -133,17 +133,15 @@ class StopLossManager:
 
         # 使用统一止损计算入口，自动判断做多/做空（M2修复：统一参数来源）
         #
-        # 2026-11-26 P0-1 棘轮口径 (11-25 22:05/22:44/00:00 三笔趋势空单复盘):
-        # 开仓已锁定初始止损价 (structural stop, 24h 摆动/2.5% 上限) 时,
-        # 旧逻辑每周期用"当前价 × (1±STOP_LOSS_PERCENT=0.5%)"重算止损,
-        # 第一个 HOLD 周期就把 2.5% 结构止损改写为"当前价+0.5%"——
-        # 止损被压进 15m 噪声带 (00:14 一根 0.5% 上影直接扫损)。
-        # 关键: 对空仓, 止损下移 = 收紧 (方向安全钳位视角), 单纯
-        # "只收紧" 棘轮仍会接受 59754→58673 的有害下移。因此:
-        # - 空仓: 保留既有止损, 完全不用当前价口径重锚; 下移收紧只由
-        #   trailing 候选 (1R 保本 / 2R 起 3×ATR 极值) 驱动。
-        # - 多仓: 保留 entry-based 追踪 (highest×99.98%) 但只允许上移,
-        #   下移 (放松) 一律忽略。
+        # 2026-11-26 P0-1 & 2026-12-09 P0-2 棘轮口径 (多空对称):
+        # 开仓已锁定初始止损价 (structural / ATR stop) 时, 旧逻辑在浮盈仅 0.3%
+        # (如 12-07 11:02 +0.31% = +0.19R) 即通过 entry-based 口径将 1.63%
+        # 宽止损直接拉到 入场价×99.98% (噪声带内, 不覆盖双边手续费), 导致正常回踩
+        # 被扫损并踏空后续 +2.79% 走势。现统一多空口径:
+        # - 锁定初始止损后, 无论多空均保留既有结构/ATR止损, 不再用 entry-based
+        #   在低浮盈区过早收紧;
+        # - 全部保本 (1R) 与利润追踪 (2R 起 3×ATR 极值) 由下方的
+        #   calculate_trailing_stop() 统一驱动, 只收紧不放松。
         # 旧状态 (无 initial_stop) 保持旧行为, 零回归。
         initial_stop = self._position_manager.initial_stop_price
         if initial_stop > 0:
@@ -152,62 +150,13 @@ class StopLossManager:
                 if self._position_manager.last_stop_price > 0
                 else initial_stop
             )
-            if position.side == "long":
-                unified_stop = self._position_manager.calculate_stop_price_unified(
-                    current_price
-                )
-                # 2026-12-03 P1 修复 (12-02 00:02→00:28 误判): 多单侧对称修复。
-                # 旧逻辑在入场后 10 分钟就把 2.5% 结构止损棘轮上移到 entry-based
-                # (≈最高价×99.98%), 叠加滑点浮亏时把止损压回 15m 噪声带 →
-                # 0.53% 亏损扫损 (59476.46 → 60712.71)。与 11-26 P0-1 三笔趋势
-                # 空单复盘是同类问题, 当时只修了空单侧。现:
-                # - 浮亏状态 (当前价 < 入场价) 跳过棘轮: 不在滑点浮亏上再收紧;
-                # - 上移封顶 入场价×99.98% (保本锁定, 绝不锁亏)。
-                entry_price = self._position_manager.entry_price
-                if entry_price > 0 and current_price < entry_price:
-                    logger.debug(
-                        "[止损更新-棘轮] 初始止损已锁定, 多仓浮亏 "
-                        "(当前价 %.2f < 入场 %.2f) → 跳过棘轮收紧, 保留结构止损 %.2f",
-                        current_price,
-                        entry_price,
-                        base_stop,
-                    )
-                    new_stop = base_stop
-                elif unified_stop > base_stop:
-                    capped = entry_price * 0.9998 if entry_price > 0 else unified_stop
-                    target = min(unified_stop, capped)
-                    if target > base_stop:
-                        new_stop = target
-                        logger.info(
-                            f"[止损更新-棘轮] 初始止损已锁定, entry-based 追踪上移 "
-                            f"{base_stop:.2f} → {new_stop:.2f} "
-                            f"(只收紧不放松, 上限=入场保本 {capped:.2f})"
-                        )
-                    else:
-                        logger.debug(
-                            "[止损更新-棘轮] 初始止损已锁定, 多仓 entry-based 候选 "
-                            "%.2f 封顶后 %.2f 未高于现有止损 %.2f → 保留 "
-                            "(封顶不得放松)",
-                            unified_stop,
-                            capped,
-                            base_stop,
-                        )
-                        new_stop = base_stop
-                else:
-                    logger.debug(
-                        "[止损更新-棘轮] 初始止损已锁定, 多仓保留现有止损 %.2f "
-                        "(候选 %.2f 未高于它, 下移放松被拒绝)",
-                        base_stop,
-                        unified_stop,
-                    )
-                    new_stop = base_stop
-            else:
-                logger.debug(
-                    "[止损更新-棘轮] 初始止损已锁定, 空仓跳过当前价口径重算 "
-                    "(保留止损 %.2f; 下移收紧仅由 trailing 候选驱动)",
-                    base_stop,
-                )
-                new_stop = base_stop
+            logger.debug(
+                "[止损更新-棘轮] 初始止损已锁定, %s仓跳过当前价/entry-based 重算 "
+                "(保留止损 %.2f; 保本与追踪收紧仅由 trailing 候选驱动)",
+                position.side,
+                base_stop,
+            )
+            new_stop = base_stop
         else:
             new_stop = self._position_manager.calculate_stop_price_unified(
                 current_price
