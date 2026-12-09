@@ -281,9 +281,22 @@ class AdaptiveTradingBot:
                 self._exchange, self.position_manager
             )
 
-            # P0 修复: 启动时无持仓 → 清理交易所侧残留算法单 (孤儿单
-            # 可能由平仓后撤单失败/崩溃遗留, 后续触发可能反向开仓)
-            if not self.position_manager.has_position():
+            # P0 修复: 启动时先向交易所对账持仓, 确认确实无持仓后再清理孤儿算法单
+            # (防止本地持久化缺失/新容器启动时误删交易所活跃保护单)
+            reconciled_flat = False
+            try:
+                position_data = await self._exchange.get_position()
+                if position_data:
+                    self.position_manager.update_from_exchange(position_data)
+                else:
+                    self.position_manager.update_from_exchange({})
+                    reconciled_flat = not self.position_manager.has_position()
+            except Exception as e:
+                logger.warning(
+                    f"[孤儿单清理] 启动对账持仓失败，跳过清理以保护既有挂单: {e}"
+                )
+
+            if reconciled_flat:
                 try:
                     await self._position_recovery.cleanup_orphan_algo_orders()
                 except Exception as e:

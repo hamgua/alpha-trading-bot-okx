@@ -313,15 +313,43 @@ class StopLossManager:
                 logger.info(f"[止损更新] 本地记录 {old_stop_order_id} 已失效")
 
         logger.info(f"[止损更新] 创建新止损单: 止损价={new_stop}, 方向={stop_side}")
-        stop_order_id = await self._exchange.create_stop_loss(
-            symbol=self._config.exchange.symbol,
-            side=stop_side,
-            amount=position.amount,
-            stop_price=new_stop,
+        stop_order_id = await self.create_stop_loss_with_retry(
+            position.amount,
+            new_stop,
+            current_price,
+            stop_side=stop_side,
         )
 
-        self._position_manager.set_stop_order(stop_order_id, new_stop)
-        logger.info(f"[止损更新] 止损单设置完成: {stop_order_id}")
+        if stop_order_id:
+            self._position_manager.set_stop_order(stop_order_id, new_stop)
+            logger.info(f"[止损更新] 止损单设置完成: {stop_order_id}")
+            return
+
+        logger.critical(
+            "[止损更新] 新止损单创建失败且重试耗尽！尝试按安全距离兜底挂单 "
+            f"(方向={position.side}, 当前价={current_price})"
+        )
+        fallback_stop = AdaptiveStopLossManager._calc_safe_stop_price(
+            current_price, position.side
+        )
+        if fallback_stop is not None:
+            fallback_id = await self.create_stop_loss_with_retry(
+                position.amount,
+                fallback_stop,
+                current_price,
+                max_retries=1,
+                stop_side=stop_side,
+            )
+            if fallback_id:
+                self._position_manager.set_stop_order(fallback_id, fallback_stop)
+                logger.warning(
+                    f"[止损更新] 兜底止损单创建成功: {fallback_id} (止损价={fallback_stop:.1f})"
+                )
+                return
+
+        logger.critical(
+            "[止损更新] 兜底止损单仍创建失败，持仓当前无交易所止损保护，需人工介入！"
+        )
 
     async def create_stop_loss_with_retry(
         self,
@@ -352,20 +380,26 @@ class StopLossManager:
                     return stop_order_id
 
                 if attempt < max_retries:
-                    stop_price = stop_price * 0.998
+                    factor = 1.002 if stop_side == "buy" else 0.998
+                    stop_price = stop_price * factor
                     logger.warning(
-                        f"[止损重试] 第{attempt + 1}次失败，尝试降低止损价至 {stop_price:.1f}"
+                        f"[止损重试] 第{attempt + 1}次失败，调整止损价至 {stop_price:.1f}"
                     )
             except Exception as e:
                 error_msg = str(e)
-                if "SL trigger price must be less than the last price" in error_msg:
-                    if attempt < max_retries:
-                        stop_price = stop_price * 0.998
-                        logger.warning(
-                            f"[止损重试] 止损价过高，第{attempt + 1}次重试，"
-                            f"降低至 {stop_price:.1f} (当前价={current_price:.1f})"
-                        )
-                        continue
+                trigger_err = (
+                    "SL trigger price must be less than the last price" in error_msg
+                    or "SL trigger price must be greater than the last price"
+                    in error_msg
+                )
+                if trigger_err and attempt < max_retries:
+                    factor = 1.002 if stop_side == "buy" else 0.998
+                    stop_price = stop_price * factor
+                    logger.warning(
+                        f"[止损重试] 触发价校验失败，第{attempt + 1}次重试，"
+                        f"调整至 {stop_price:.1f} (当前价={current_price:.1f})"
+                    )
+                    continue
                 logger.error(f"[止损重试] 创建止损单失败: {e}")
                 break
 

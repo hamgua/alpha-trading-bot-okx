@@ -196,9 +196,37 @@ class TestRecovery:
                 "entry_price": 84000.0,
             }
         )
+        bot._exchange.get_algo_orders = AsyncMock(
+            return_value=[{"info": {"algoId": "TP-OLD", "tpTriggerPx": "84840.0"}}]
+        )
         bot._stop_loss_manager = MagicMock()
         bot._stop_loss_manager.get_existing_stop_order_id = AsyncMock(
             return_value="SL-EXIST"
         )
         await bot._check_stop_order_recovery()
         bot._exchange.create_take_profit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_recovery_recreates_when_local_tp_missing_on_exchange(
+        self, tmp_path
+    ) -> None:
+        """P1-6: 本地记录有止盈单 ID, 但交易所侧已撤销/失效 → 自动重建止盈单。"""
+        bot = _make_bot(tmp_path)
+        bot.position_manager.update_position(0.02, 84000.0, SYMBOL)
+        bot.position_manager.set_take_profit_order("TP-GONE", 84840.0)
+        bot._exchange.get_position = AsyncMock(
+            return_value={
+                "symbol": SYMBOL,
+                "side": "long",
+                "amount": 0.02,
+                "entry_price": 84000.0,
+            }
+        )
+        bot._exchange.get_algo_orders = AsyncMock(return_value=[])
+        bot._stop_loss_manager = MagicMock()
+        bot._stop_loss_manager.get_existing_stop_order_id = AsyncMock(
+            return_value="SL-EXIST"
+        )
+        await bot._check_stop_order_recovery()
+        bot._exchange.create_take_profit.assert_awaited_once()
+        assert bot.position_manager.take_profit_order_id == "TP-1"

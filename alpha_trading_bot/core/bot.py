@@ -187,11 +187,46 @@ class TradingBot:
             logger.warning("[止损恢复] 有持仓但无止损单，需要重建止损单")
             await self._recreate_stop_order()
 
-        # P1-3: 止盈单恢复（与止损恢复对称）：有持仓但本地无止盈单 ID →
-        # 按入场价重建。持久化已有止盈单 ID 时视为仍在生效（止盈单若已
-        # 触发，仓位已平，不会走到这里）。
-        if not self.position_manager.take_profit_order_id:
+        # P1-3 + P1-6: 止盈单恢复（与止损恢复对称）：不仅检查本地缓存，
+        # 还要向交易所核验活跃算法单中是否确有止盈单，避免交易所端人工撤单/过期后无感知。
+        exchange_tp_order_id = await self._get_existing_take_profit_order_id()
+        if exchange_tp_order_id:
+            if self.position_manager.take_profit_order_id != exchange_tp_order_id:
+                logger.info(f"[止盈恢复] 同步交易所止盈单: {exchange_tp_order_id}")
+                self.position_manager.set_take_profit_order(
+                    exchange_tp_order_id, self.position_manager.last_take_profit_price
+                )
+        else:
+            if self.position_manager.take_profit_order_id:
+                logger.warning(
+                    f"[止盈恢复] 本地止盈单 {self.position_manager.take_profit_order_id} "
+                    "在交易所侧已失效，准备重建"
+                )
+                self.position_manager.set_take_profit_order(None, 0.0)
             await self._recreate_take_profit_order()
+
+    async def _get_existing_take_profit_order_id(self) -> Optional[str]:
+        """查询交易所中现有的止盈单ID"""
+        if not hasattr(self._exchange, "get_algo_orders"):
+            return self.position_manager.take_profit_order_id
+        try:
+            algo_orders = await self._exchange.get_algo_orders(
+                self.config.exchange.symbol
+            )
+            for order in algo_orders or []:
+                info = order.get("info", {}) if isinstance(order, dict) else {}
+                algo_id = info.get("algoId") or (
+                    order.get("id") if isinstance(order, dict) else None
+                )
+                if not algo_id:
+                    continue
+                tp_price = info.get("tpTriggerPx") or info.get("takeProfitPrice")
+                if tp_price:
+                    return str(algo_id)
+        except Exception as e:
+            logger.warning(f"[止盈恢复] 查询交易所止盈单失败 (保留本地记录): {e}")
+            return self.position_manager.take_profit_order_id
+        return None
 
     async def _cleanup_orphan_algo_orders(self) -> None:
         """P0: 清理交易所侧残留算法单（委托 PositionRecoveryManager）"""
@@ -217,8 +252,25 @@ class TradingBot:
             logger.error("[止损恢复] 无法获取当前价格")
             return
 
-        # 计算止损价 (2026-11-24: 多空统一, 空仓止损走 ATR 逻辑)
-        stop_price = self.position_manager.calculate_stop_price_unified(current_price)
+        # 优先沿用持久化的既定止损价（避免重启时刻现价已浮亏时重新外扩止损放大亏损）；
+        # 若本地无记录再按当前价计算，并做方向安全校验
+        saved_stop = (
+            self.position_manager.last_stop_price
+            or self.position_manager.initial_stop_price
+        )
+        if saved_stop > 0:
+            is_valid_side = (
+                position.side == "long" and saved_stop < current_price
+            ) or (position.side == "short" and saved_stop > current_price)
+            stop_price = (
+                saved_stop
+                if is_valid_side
+                else self.position_manager.calculate_stop_price_unified(current_price)
+            )
+        else:
+            stop_price = self.position_manager.calculate_stop_price_unified(
+                current_price
+            )
         if stop_price <= 0:
             logger.error("[止损恢复] 无法计算止损价 (仓位方向无效?)")
             return
@@ -568,16 +620,12 @@ class TradingBot:
             # AI 路径未开仓 (HOLD / 被门禁拦) 且技术极端超卖条件满足时,
             # 独立规则抄底 (半仓, 每日 1 次)。回放: 11-21 14:14 RSI=16
             # 底部原路径 66.5%<0.75 被拦, 错过 55.6k→60.7k 反弹。
-            if (
-                not has_position
-                and signal != "BUY"
-                and execution_result.action
-                in (
-                    "none",
-                    "blocked_low_confidence",
-                    # 2026-11-26 P2-10: AI 等待信号确认时技术通道不受影响
-                    "blocked_signal_confirm",
-                )
+            # P1-4 修复: 统一使用实时持仓状态, 且不因 AI 给出弱 BUY 信号被压制
+            if not self.position_manager.has_position() and execution_result.action in (
+                "none",
+                "blocked_low_confidence",
+                # 2026-11-26 P2-10: AI 等待信号确认时技术通道不受影响
+                "blocked_signal_confirm",
             ):
                 oversold_result = await self._maybe_oversold_bottom_buy(
                     market_data, current_price
@@ -593,20 +641,16 @@ class TradingBot:
             # 1h RSI 超买 + 做空 R/R ≥ 阈值时, 独立规则做空 (半仓, 每日 N 次)。
             # 回放: 11-23 22:00-23:57 做空 R/R 3.0-7.1 + RSI(1h) 67-78,
             # 随后 11-24 62.8k→59.5k 主跌段。
-            if (
-                not self.position_manager.has_position()
-                and signal != "SHORT"
-                and execution_result.action
-                in (
-                    "none",
-                    "blocked_low_confidence",
-                    "blocked_daily_limit",
-                    "blocked_cooldown",
-                    "blocked_drawdown",
-                    "blocked_short_disabled",
-                    # 2026-11-26 P2-10: AI 等待信号确认时技术通道不受影响
-                    "blocked_signal_confirm",
-                )
+            # P1-4 修复: 不因 AI 给出弱 SHORT 信号被门禁拦截而压制独立通道
+            if not self.position_manager.has_position() and execution_result.action in (
+                "none",
+                "blocked_low_confidence",
+                "blocked_daily_limit",
+                "blocked_cooldown",
+                "blocked_drawdown",
+                "blocked_short_disabled",
+                # 2026-11-26 P2-10: AI 等待信号确认时技术通道不受影响
+                "blocked_signal_confirm",
             ):
                 climax_result = await self._maybe_climax_short(
                     market_data, current_price
@@ -621,20 +665,16 @@ class TradingBot:
             # AI 路径未开仓 (HOLD / 被门禁拦) 且趋势方向条件满足
             # (SMA10/20 1h 方向 + 24h 涨跌幅 ±2% + RSI 排除) → 趋势方向半仓,
             # 让利润奔跑由追踪止损承接 (见 StopLossManager trailing)。
-            if (
-                not self.position_manager.has_position()
-                and signal not in ("BUY", "SHORT")
-                and execution_result.action
-                in (
-                    "none",
-                    "blocked_low_confidence",
-                    "blocked_daily_limit",
-                    "blocked_cooldown",
-                    "blocked_drawdown",
-                    "blocked_short_disabled",
-                    # 2026-11-26 P2-10: AI 等待信号确认时技术通道不受影响
-                    "blocked_signal_confirm",
-                )
+            # P1-4 修复: AI 有方向信号但未实际开仓(如置信度低/被拦截)时允许趋势接管
+            if not self.position_manager.has_position() and execution_result.action in (
+                "none",
+                "blocked_low_confidence",
+                "blocked_daily_limit",
+                "blocked_cooldown",
+                "blocked_drawdown",
+                "blocked_short_disabled",
+                # 2026-11-26 P2-10: AI 等待信号确认时技术通道不受影响
+                "blocked_signal_confirm",
             ):
                 trend_result = await self._maybe_trend_follow(
                     market_data, current_price
@@ -2394,6 +2434,8 @@ class TradingBot:
                 )
                 return False
             filled = False
+            actual_amount = amount
+            actual_price = limit_px
             # 2026-12-03 追加需求 C4: 成交确认窗口可配置 (默认 5s, 原 3s)
             fill_wait = self.config.trading.entry_fill_wait_seconds
             for _poll in range(fill_wait):
@@ -2419,6 +2461,17 @@ class TradingBot:
                                 )
                             except Exception as e:
                                 logger.warning("[开仓] 部分成交后撤剩余失败: %s", e)
+                            try:
+                                status = await self._exchange.get_order_status(
+                                    order_id, self.config.exchange.symbol
+                                )
+                            except Exception as e:
+                                logger.warning(
+                                    "[开仓] 撤单后复查成交量失败，沿用上次状态: %s", e
+                                )
+                        actual_amount = status.filled_amount
+                        if status.average_price and status.average_price > 0:
+                            actual_price = status.average_price
                         break
                     if status.status in (
                         OrderStatus.CANCELED,
@@ -2441,10 +2494,35 @@ class TradingBot:
                     fill_wait,
                 )
                 return False
+
+            try:
+                actual_amount = self._exchange.normalize_order_size(actual_amount)
+            except ValueError:
+                logger.warning(
+                    "[开仓] postOnly 实际成交 %.4f 张低于最小张数，尝试市价清理碎仓",
+                    actual_amount,
+                )
+                close_side = "buy" if side == "short" else "sell"
+                try:
+                    await self._exchange.create_order(
+                        symbol=self.config.exchange.symbol,
+                        side=close_side,
+                        amount=actual_amount,
+                        price=None,
+                    )
+                except Exception as e:
+                    logger.critical("[开仓] 碎仓清理失败: %s", e)
+                return False
+            except RuntimeError:
+                pass
+
+            amount = actual_amount
+            price = actual_price
             logger.info(
-                "[开仓] postOnly 限价单已成交: ID=%s, 限价=%.1f (点差 %.3f%%)",
+                "[开仓] postOnly 限价单已成交: ID=%s, 实际成交=%.4f张, 均价=%.1f (点差 %.3f%%)",
                 order_id,
-                limit_px,
+                amount,
+                price,
                 spread * 100,
             )
         else:

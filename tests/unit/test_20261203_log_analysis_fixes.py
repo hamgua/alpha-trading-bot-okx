@@ -268,3 +268,71 @@ def test_relief_thresholds_sane() -> None:
 def test_module_level_flag_reflects_default() -> None:
     """integrator 引用的模块级标志默认为 False (防误开)。"""
     assert ADAPTIVE_BUY_RELIEF_ENABLED is False
+
+
+# ==================== P0 级回归: postOnly 部分成交与止损更新重试 ====================
+
+
+@pytest.mark.asyncio
+async def test_open_position_post_only_partial_fill_adjusts_amount(
+    tmp_path: Path,
+) -> None:
+    """P0-1 修复: postOnly 部分成交并撤剩余后, 仓位和保护单必须按实际成交量记录。"""
+    bot = _make_bot(tmp_path, live=True)
+    bot._exchange.test_mode = False
+    # 模拟初始请求 0.03 张，但仅成交 0.01 张
+    bot._exchange.get_order_status = AsyncMock(
+        return_value=SimpleNamespace(
+            filled_amount=0.01,
+            average_price=60020.0,
+            status="closed",
+        )
+    )
+    bot._exchange.cancel_order = AsyncMock(return_value=(True, "ok"))
+
+    result = await bot._open_position(60000.0)
+
+    assert result is True
+    assert bot.position_manager.position is not None
+    assert bot.position_manager.position.amount == pytest.approx(0.01)
+    assert bot.position_manager.entry_price == pytest.approx(60020.0)
+    sl_call = bot._exchange.create_stop_loss.call_args
+    assert sl_call.kwargs["amount"] == pytest.approx(0.01)
+    tp_call = bot._exchange.create_take_profit.call_args
+    assert tp_call.kwargs["amount"] == pytest.approx(0.01)
+
+
+@pytest.mark.asyncio
+async def test_stop_loss_manager_update_retries_and_falls_back(
+    tmp_path: Path,
+) -> None:
+    """P0-2 修复: 止损更新重试耗尽时，尝试用安全距离兜底挂单，避免变裸仓。"""
+    from alpha_trading_bot.core.stop_loss_manager import StopLossManager
+
+    config = _make_config(live=True)
+    pm = PositionManager(config, data_dir=tmp_path)
+    pm.update_position(0.02, 60000.0, "BTC/USDT:USDT", side="long")
+    pm.set_stop_order("SL-OLD", 59500.0)
+
+    exchange = MagicMock()
+    exchange.get_algo_orders = AsyncMock(return_value=[])
+    exchange.get_open_orders = AsyncMock(return_value=[])
+    exchange.cancel_algo_order = AsyncMock(return_value=(True, "ok"))
+
+    # 前 3 次请求（0, 1, 2）模拟因触发价异常失败，第 4 次（兜底挂单）成功
+    attempts = 0
+
+    async def _mock_create_sl(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3:
+            raise RuntimeError("SL trigger price must be less than the last price")
+        return "SL-FALLBACK"
+
+    exchange.create_stop_loss = AsyncMock(side_effect=_mock_create_sl)
+
+    sl_mgr = StopLossManager(exchange, config, pm)
+    await sl_mgr.update_stop_loss(61000.0)
+
+    assert pm.stop_order_id == "SL-FALLBACK"
+    assert attempts == 4
