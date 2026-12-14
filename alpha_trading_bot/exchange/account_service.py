@@ -93,17 +93,15 @@ class AccountService:
         for account in response.get("data") or []:
             for detail in account.get("details") or []:
                 if detail.get("ccy") == "USDT":
-                    # eq = 币种总权益（cashBal + upl + 冻结保证金）；缺失时依次回退
+                    # eq 是币种总权益，不能回退到开仓后下降的可用保证金。
                     eq = to_float(detail.get("eq"), 0.0)
                     if eq > 0:
                         return eq
                     cash_bal = to_float(detail.get("cashBal"), 0.0)
                     if cash_bal > 0:
                         return cash_bal + to_float(detail.get("upl"), 0.0)
-                    return to_float(
-                        detail.get("availEq"),
-                        to_float(detail.get("availBal"), 0.0),
-                    )
+                    logger.warning("[权益查询] USDT 总权益字段缺失，跳过回撤刷新")
+                    return 0.0
             total_eq = to_float(account.get("totalEq"), 0.0)
             if total_eq > 0:
                 return total_eq

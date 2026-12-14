@@ -518,7 +518,7 @@ class ExchangeClient:
         (12-05~12-07 日志 7 次 ERROR + 21 次 WARNING, 保护单归因永远
         回退启发式)。现在两者皆空时直接返回空列表, 不再发注定失败的请求。
         注意: 该接口无法按 state 枚举 filled 单, 需要"最近成交价"的场景
-        请改用 get_trade_bills (精确 fillPx + realizedPnl + fee)。
+        成交价、盈亏和手续费请通过 get_trade_bills 读取 /trade/fills-history。
         """
         if not algo_id and not state:
             logger.warning(
@@ -575,31 +575,36 @@ class ExchangeClient:
         return collected
 
     async def get_trade_bills(self, symbol: str, limit: int = 20) -> list:
-        """获取成交账单 (OKX GET /trade/bills, 2026-12-03 日志分析 P1 修复)。
+        """读取 OKX 成交历史并兼容现有对账字段。
 
-        返回原始账单列表, 每条含 realizedPnl (已实现盈亏, 含多空对冲),
-        fee (手续费, 负值), fillPx, side (开平方向 buy/sell 按账单口径),
-        ts 等字段。用于对账平仓时记录真实 PnL, 取代启发式推断。
-        查询失败返回空列表 (best-effort, 调用方回退估算口径)。
+        /trade/fills-history 返回 fillPnl、fillSz、fillTime 和 fee。
+        保留成交 ID、订单 ID、合约和手续费币种，供调用方去重与核验。
+        接口失败时显式告警并返回空列表，不能把失败当作零盈亏。
         """
         try:
-            method = get_callable(
-                self.exchange,
-                "private_get_trade_bills",
-                "privateGetTradeBills",
-            )
-            if method is None:
-                raise RuntimeError("OKX trade-bills endpoint is unavailable")
-            params = {"instId": okx_inst_id_from_symbol(symbol), "limit": str(limit)}
-            response = await self._get_raw_executor().call(
-                "private_get_trade_bills",
-                "privateGetTradeBills",
+            params = {
+                "instType": "SWAP",
+                "instId": okx_inst_id_from_symbol(symbol),
+                "limit": str(min(max(limit, 1), 100)),
+            }
+            response: Dict[str, Any] = await self._get_raw_executor().call(
+                "private_get_trade_fills_history",
+                "privateGetTradeFillsHistory",
                 params,
-                unavailable_message="OKX trade-bills endpoint is unavailable",
+                unavailable_message="OKX fills-history endpoint is unavailable",
             )
-            return list(response.get("data") or [])
+            ensure_okx_success(response, "fills history")
+            return [
+                {
+                    **fill,
+                    "realizedPnl": fill.get("fillPnl", ""),
+                    "ts": fill.get("fillTime") or fill.get("ts") or "",
+                }
+                for fill in response.get("data") or []
+                if isinstance(fill, dict)
+            ]
         except Exception as e:
-            logger.info(f"[成交账单] 查询失败 (回退估算口径): {e}")
+            logger.warning("[成交账单] 查询失败 (回退估算口径): %s", e)
             return []
 
     async def cleanup(self) -> None:

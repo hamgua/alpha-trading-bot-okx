@@ -48,7 +48,9 @@ def _journal_lines(tmp_path: Path) -> list:
     lines = []
     for f in state_dir.glob("decision_journal-*.jsonl"):
         lines += [
-            json.loads(l) for l in f.read_text(encoding="utf-8").splitlines() if l
+            json.loads(line)
+            for line in f.read_text(encoding="utf-8").splitlines()
+            if line
         ]
     return lines
 
@@ -67,7 +69,7 @@ async def test_cycle_writes_journal_entry(tmp_path) -> None:
     from alpha_trading_bot.core.bot import ExecutionResult
 
     await bot._record_decision(market_data, "HOLD", ExecutionResult("none"))
-    entries = [l for l in _journal_lines(tmp_path) if l["type"] == "cycle"]
+    entries = [line for line in _journal_lines(tmp_path) if line["type"] == "cycle"]
     assert len(entries) == 2
     e = entries[-1]
     assert e["price"] == 84000.0
@@ -76,6 +78,58 @@ async def test_cycle_writes_journal_entry(tmp_path) -> None:
     assert e["jev"]["choice"] == "hold"
     assert e["execution"]["action"] == "none"
     assert e["final"] == "HOLD"
+
+
+@pytest.mark.asyncio
+async def test_journal_exposes_blocking_gates_and_health(tmp_path: Path) -> None:
+    from alpha_trading_bot.core.bot import ExecutionResult
+
+    bot = _make_bot(tmp_path)
+    bot._ai_client.get_provider_health.return_value = {
+        "qwen_self_built": {"status": "healthy", "consecutive_failures": 0}
+    }
+    bot._drawdown_guard.check(100)
+    bot._drawdown_status = bot._drawdown_guard.check(69)
+    await bot._record_decision(
+        {
+            "price": 60000,
+            "final_confidence": 0.61,
+            "long_risk_reward_ratio": 2.3,
+            "short_risk_reward_ratio": 0.4,
+            "market_structure_direction": "long",
+            "entry_channel_audit": {
+                "trend": {"result": "skipped", "reason": "high_volatility"}
+            },
+            "technical": {"rsi": 0},
+        },
+        "BUY",
+        ExecutionResult("blocked_confidence", "below_gate"),
+    )
+    entry = _journal_lines(tmp_path)[-1]
+    assert entry["drawdown"]["halted"] is True
+    assert entry["drawdown"]["threshold"] == 0.3
+    assert entry["gates"]["min_confidence_open"] == 0.65
+    assert entry["gates"]["final_confidence"] == 0.61
+    assert entry["gates"]["long_rr"] == 2.3
+    assert entry["market"]["rsi"] == 0
+    assert entry["entry_channel_audit"]["trend"]["reason"] == "high_volatility"
+    assert entry["ai_health"]["qwen_self_built"]["status"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_ai_failure_does_not_reuse_stale_direction(tmp_path: Path) -> None:
+    from alpha_trading_bot.core.bot import ExecutionResult
+
+    bot = _make_bot(tmp_path)
+    bot._ai_client.get_last_signal_trace.return_value = {
+        "integrator": {"final_signal": "BUY"}
+    }
+    await bot._record_decision(
+        {"price": 60000}, None, ExecutionResult("ai_unavailable", "timeout")
+    )
+    entry = _journal_lines(tmp_path)[-1]
+    assert entry["final"] == "UNAVAILABLE"
+    assert entry["integrator"] == {}
 
 
 @pytest.mark.asyncio

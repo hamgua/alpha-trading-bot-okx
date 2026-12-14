@@ -10,11 +10,12 @@
 
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from .state_persistence import resolve_state_data_dir
 
@@ -50,6 +51,9 @@ class DrawdownGuard:
         self._threshold = threshold
         self._file = resolve_state_data_dir(data_dir) / BASELINE_FILENAME
         self._load()
+        self._last_equity: Optional[float] = None
+        self._last_drawdown: Optional[float] = None
+        self._equity_valid = False
         if resume:
             if self._halted_since is not None:
                 logger.warning(
@@ -67,8 +71,9 @@ class DrawdownGuard:
 
     def check(self, equity: float) -> DrawdownStatus:
         """用最新权益检查回撤状态（每个交易周期调用一次）。"""
-        if equity <= 0:
-            # API 失败时 get_balance 返回 0.0：不更新状态，避免误停机
+        if not math.isfinite(equity) or equity <= 0:
+            self._equity_valid = False
+            # API 失败时不更新基准，非有限输入不得污染持久化高水位。
             return DrawdownStatus(
                 halted=self._halted_since is not None,
                 drawdown=0.0,
@@ -81,6 +86,9 @@ class DrawdownGuard:
         else:
             self._high_water = max(self._high_water, equity)
         drawdown = (self._high_water - equity) / self._high_water
+        self._last_equity = equity
+        self._last_drawdown = drawdown
+        self._equity_valid = True
         just_tripped = False
         if self._halted_since is None and drawdown >= self._threshold:
             self._halted_since = time.time()
@@ -101,6 +109,21 @@ class DrawdownGuard:
             just_tripped=just_tripped,
             skipped=False,
         )
+
+    def diagnostics(self) -> Dict[str, Any]:
+        """返回只读诊断，区分当前回撤和历史触发后保留的停机锁。"""
+        halted = self._halted_since is not None
+        return {
+            "halted": halted,
+            "reason": "latched_drawdown_halt" if halted else "active",
+            "high_water": self._high_water,
+            "equity": self._last_equity,
+            "equity_valid": self._equity_valid,
+            "drawdown": self._last_drawdown,
+            "threshold": self._threshold,
+            "halted_since": self._halted_since,
+            "resume_required": halted,
+        }
 
     def snapshot(self) -> DrawdownStatus:
         """返回当前状态（无新权益读取；余额获取失败时 fail-closed 兜底）。

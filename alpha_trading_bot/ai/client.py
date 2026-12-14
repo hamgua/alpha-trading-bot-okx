@@ -278,6 +278,7 @@ class AIClient:
 
         # P1 决策日志：本次 get_signal 的信号溯源（各层中间结果）
         self._last_signal_trace: Dict[str, Any] = {}
+        self._provider_health: Dict[str, Dict[str, Any]] = {}
         # P1: 最近一次实际使用的 LLM provider（single=default_provider，fusion="fusion"）
         self._last_llm_provider: str = ""
 
@@ -744,7 +745,19 @@ class AIClient:
 
         for attempt in range(self.MAX_RETRIES):
             try:
-                return await self._call_ai(provider, market_data, api_key, jev_context)
+                response = await self._call_ai(
+                    provider, market_data, api_key, jev_context
+                )
+                health = self._provider_health.setdefault(provider, {})
+                if health.get("consecutive_failures", 0):
+                    logger.info("[AI健康] 提供商 %s 已恢复", provider)
+                health.update(
+                    status="healthy",
+                    consecutive_failures=0,
+                    error_category=None,
+                    last_success_at=time.time(),
+                )
+                return response
             except Exception as e:
                 last_error = e
 
@@ -771,13 +784,51 @@ class AIClient:
         if last_error is None:
             raise RuntimeError(f"AI[{provider}] 调用失败，且未捕获到明确异常")
 
+        health = self._provider_health.setdefault(provider, {})
+        health.update(
+            status="unavailable",
+            consecutive_failures=health.get("consecutive_failures", 0) + 1,
+            error_category=self._error_category(last_error),
+            last_failure_at=time.time(),
+        )
+        logger.warning(
+            "[AI健康] 提供商=%s 类别=%s 连续失败=%d",
+            provider,
+            health["error_category"],
+            health["consecutive_failures"],
+        )
         raise last_error
+
+    @staticmethod
+    def _error_category(error: Exception) -> str:
+        """分类供监控使用，不保存包含凭据或响应正文的异常字符串。"""
+        message = str(error).lower()
+        if any(
+            token in message
+            for token in ("401", "403", "invalid token", "unauthorized")
+        ):
+            return "authentication"
+        if "429" in message or "too many requests" in message:
+            return "rate_limit"
+        if "timeout" in message or "超时" in message:
+            return "timeout"
+        if "http 50" in message:
+            return "server"
+        if "connection" in message or "网络" in message:
+            return "network"
+        return "other"
+
+    def get_provider_health(self) -> Dict[str, Dict[str, Any]]:
+        """返回不含敏感正文的提供商健康快照。"""
+        return copy.deepcopy(self._provider_health)
 
     def _should_retry_error(
         self, error: Exception, provider: str, attempt: int
     ) -> bool:
         """判断是否应该重试"""
         error_str = str(error).lower()
+        if self._error_category(error) == "authentication":
+            return False
 
         # 不重试的错误（客户端问题或服务器过载，不会因重试而解决）
         no_retry_keywords = [

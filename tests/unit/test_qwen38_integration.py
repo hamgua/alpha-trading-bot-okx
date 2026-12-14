@@ -1,6 +1,6 @@
 """qwen38 (自建 ninfer 服务, 当前模型 qwen4-35b-a3b-fp8) 接入与契约测试。
 
-2026-12-04: 模型 qwen3.8-27b → qwen4-35b-a3b-fp8 (地址不变);
+2026-12-07 更新渠道地址，旧 qwen38 标识继续作为别名兼容。
 API key 环境变量 QWEN38_API_KEY → QWEN_SELF_BUILT_API_KEY (旧名兼容回退)。
 """
 
@@ -13,11 +13,12 @@ from alpha_trading_bot.config.models import AIConfig, resolve_provider
 
 
 def test_provider_registry_contains_qwen38() -> None:
-    """qwen38 必须在 provider 注册表中，指向自建 ninfer 服务。"""
+    """自建渠道使用当前地址，旧提供商名称必须保持别名兼容。"""
     config = get_provider_config("qwen_self_built")
     assert config["base_url"] == (
-        "https://test-qwen38-27b.xxfcloud.com/v1/chat/completions"
+        "https://test-models.xxfcloud.com/v1/chat/completions"
     )
+    assert get_provider_config("qwen38") == config
     assert config["model"] == "qwen4-35b-a3b-fp8"
 
 

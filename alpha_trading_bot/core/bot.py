@@ -476,14 +476,16 @@ class TradingBot:
                 # 是哪张单触发的。此处按 当前价 vs 止损/止盈价 做 best-effort
                 # 归因, 明确盈亏路径 (仅审计日志, 不改状态)。
                 await self._log_protection_order_fill(current_price)
-                # 2026-12-03 P1 修复: 从交易所成交账单 (/trade/bills) 记录
+                # 交易所成交历史用于记录已确认的数量、成交价及手续费。
                 # 真实 PnL (realizedPnl+fee), 补上对账平仓路径缺失的
                 # record_trade(close) —— 此前台账只有启发式"推断值"。
                 await self._record_realized_pnl_from_bills()
+                local_position = self.position_manager.position
+                local_side = local_position.side if local_position else "N/A"
                 logger.warning(
                     "[持仓对账] API返回无持仓，但本地PositionManager仍有持仓状态，"
-                    f"清理本地缓存。本地持仓: "
-                    f"方向={self.position_manager.position.side if self.position_manager.position else 'N/A'}, "
+                    "清理本地缓存。本地持仓: "
+                    f"方向={local_side}, "
                     f"入场价={self.position_manager.entry_price}"
                 )
                 # P0-2: 仓位在交易所侧被平掉（止损/止盈单触发），
@@ -732,6 +734,17 @@ class TradingBot:
             else:
                 equity = await self._exchange.get_balance()
             self._drawdown_status = self._drawdown_guard.check(equity)
+            if self._drawdown_status.halted:
+                diagnostic = self._drawdown_guard.diagnostics()
+                logger.info(
+                    "[风控诊断] 历史回撤停机锁生效，当前权益=%s 高水位=%.4f "
+                    "当前回撤=%s 阈值=%.1f%% 触发时间=%s；权益恢复不会自动解除停机",
+                    diagnostic["equity"],
+                    diagnostic["high_water"],
+                    diagnostic["drawdown"],
+                    diagnostic["threshold"] * 100,
+                    diagnostic["halted_since"],
+                )
         except Exception as e:
             logger.warning(
                 "[风控总闸] 权益获取失败，跳过本轮检查（fail-closed：保留既有停机状态）: %s",
@@ -751,26 +764,45 @@ class TradingBot:
         try:
             trace = (
                 self._ai_client.get_last_signal_trace()
-                if self._ai_client is not None
+                if self._ai_client is not None and signal is not None
                 else {}
             )
             integrator = trace.get("integrator") or {}
             final = integrator.get("final_signal") or signal
+            technical = market_data.get("technical") or {}
+            health_fn = getattr(self._ai_client, "get_provider_health", None)
+            health = health_fn() if callable(health_fn) else {}
+            if not isinstance(health, dict):
+                health = {}
             entry = {
                 "price": market_data.get("price"),
                 "market": {
                     "price": market_data.get("price"),
-                    "rsi": (market_data.get("technical") or {}).get("rsi")
-                    or market_data.get("rsi"),
-                    "atr": (market_data.get("technical") or {}).get("atr")
-                    or market_data.get("atr"),
+                    "rsi": technical.get("rsi", market_data.get("rsi")),
+                    "atr": technical.get("atr", market_data.get("atr")),
+                    "atr_percent": technical.get("atr_percent"),
+                    "structure_direction": market_data.get(
+                        "market_structure_direction"
+                    ),
                     "change_24h": market_data.get("change_percent"),
                 },
                 "jev": trace.get("jev"),
                 "llm": trace.get("llm"),
                 "integrator": integrator,
                 "cache_hit": bool(trace.get("cache_hit")),
-                "final": str(final).upper(),
+                "entry_channel_audit": market_data.get("entry_channel_audit", {}),
+                "ai_health": health,
+                "drawdown": self._drawdown_guard.diagnostics(),
+                "gates": {
+                    "final_confidence": market_data.get("final_confidence"),
+                    "min_confidence_open": self.config.trading.min_confidence_open,
+                    "min_confidence_close": self.config.trading.min_confidence_close,
+                    "long_rr": market_data.get("long_risk_reward_ratio"),
+                    "short_rr": market_data.get("short_risk_reward_ratio"),
+                    "daily_open_limit": self.config.trading.daily_open_limit,
+                    "cooldown_minutes": self.config.trading.post_close_cooldown_minutes,
+                },
+                "final": str(final).upper() if final is not None else "UNAVAILABLE",
                 "execution": {
                     "action": execution.action if execution else "error",
                     "detail": execution.detail if execution else "",
@@ -1399,7 +1431,7 @@ class TradingBot:
         # 扫描 —— 但 OKX 该接口要求 algoId/state 必填其一, 且 state 无法
         # 枚举 filled 单 (官方文档有效值仅 effective/canceled/order_failed),
         # 此路径永远 50015 失败 → 归因永久"未知保护单"。改用成交账单
-        # (/trade/bills, 已在 _record_realized_pnl_from_bills 验证可用):
+        # (/trade/fills-history，字段由 get_trade_bills 规范化):
         # 取开仓以来的平仓方向成交, fillPx 与本地止损/止盈价 ±0.5% 匹配,
         # 精确到真实成交价 (优于算法单触发价)。
         ref_pairs: List[Tuple[float, str]] = []
@@ -1549,9 +1581,10 @@ class TradingBot:
         对账发现仓位已在交易所侧消失时, 旧路径只做归因日志, 不写
         record_trade(close), 台账 PnL 只能靠启发式推断 (12-01 16:14 误估
         -0.04% vs 实际 ~-0.86%; 12-02 00:28 误估 -0.39% vs 实际 -0.53%)。
-        此处取开仓以来的平仓方向成交 (long→sell, short→buy), 汇总
-        realizedPnl + fee 得真实 PnL (含手续费), 落库供 ML 自适应/复盘使用。
-        任何异常不中断主流程, 查询失败静默 (归因日志仍保留启发式口径)。
+        此处取开仓以来的平仓方向成交 (long→sell, short→buy)，去重并核验
+        完整数量，使用数量加权价和 realizedPnl + 平仓费。开仓费数量也匹配
+        时才纳入，entry_fee_complete 标记完整性。资金费和未关联手续费不计入。
+        任何异常不中断主流程，查询或完整性检查失败时告警并保留推断口径。
         """
         try:
             pm = self.position_manager
@@ -1571,33 +1604,87 @@ class TradingBot:
                     )
                 except ValueError:
                     entry_ts = 0
+            import math
+
+            from ..exchange.okx_raw import okx_inst_id_from_symbol
+
             realized = 0.0
             fee_total = 0.0
-            fill_px = 0.0
+            entry_fee = 0.0
+            entry_size = 0.0
+            close_size = 0.0
+            weighted_price = 0.0
+            weight_total = 0.0
             fills = 0
+            sized_fills = 0
+            seen = set()
+            inst_id = okx_inst_id_from_symbol(symbol)
             for bill in bills:
                 try:
-                    if str(bill.get("side") or "") != close_side:
+                    if bill.get("instId") and bill["instId"] != inst_id:
+                        continue
+                    if bill.get("posSide") not in (None, "", "net", pos.side):
                         continue
                     ts = int(bill.get("ts") or 0)
-                    if entry_ts and ts < entry_ts:
+                    if not entry_ts or not ts or ts < entry_ts - 5000:
                         continue
                     px = float(bill.get("fillPx") or 0)
-                    if px <= 0:
+                    pnl_value = float(bill.get("realizedPnl", ""))
+                    fee = float(bill.get("fee", ""))
+                    size = float(bill.get("fillSz") or 0)
+                    if not all(math.isfinite(v) for v in (px, pnl_value, fee, size)):
                         continue
-                    realized += float(bill.get("realizedPnl") or 0)
-                    fee_total += float(bill.get("fee") or 0)
-                    fill_px = px
+                    if (
+                        px <= 0
+                        or size < 0
+                        or bill.get("feeCcy") not in (None, "", "USDT")
+                    ):
+                        continue
+                    identity = (bill.get("ordId"), bill.get("tradeId"))
+                    if identity[1]:
+                        if identity in seen:
+                            continue
+                        seen.add(identity)
+                    side = str(bill.get("side") or "")
+                    if side != close_side:
+                        if side in ("buy", "sell") and pnl_value == 0:
+                            entry_fee += fee
+                            entry_size += size
+                        continue
+                    # 本地入场时间比交易所成交时间略晚，容许五秒时钟/写入差。
+                    realized += pnl_value
+                    fee_total += fee
+                    weight = size if size > 0 else 1.0
+                    weighted_price += px * weight
+                    weight_total += weight
+                    close_size += size
+                    sized_fills += int(size > 0)
                     fills += 1
                 except (TypeError, ValueError):
                     continue
             if fills == 0:
-                logger.info(
-                    "[真实PnL] 成交账单无开仓以来平仓方向(%s)成交 "
-                    "→ PnL 保持推断口径",
+                logger.warning(
+                    "[真实PnL] 成交账单无有效平仓方向(%s)成交，保留推断口径",
                     close_side,
                 )
                 return
+            # 只有覆盖完整数量的记录才能称为确认平仓。
+            if sized_fills != fills or not math.isclose(
+                close_size, pos.amount, rel_tol=1e-6, abs_tol=1e-9
+            ):
+                logger.warning(
+                    "[真实PnL] 平仓数量不完整或跨仓位，成交 %.6f / 持仓 %.6f，暂不确认盈亏",
+                    close_size,
+                    pos.amount,
+                )
+                return
+            fill_px = weighted_price / weight_total
+            entry_fee_complete = bool(sized_fills) and math.isclose(
+                entry_size, pos.amount, rel_tol=1e-6, abs_tol=1e-9
+            )
+            # 仅数量吻合时计入开仓费，否则只声明已确认的平仓侧净额。
+            if entry_fee_complete:
+                fee_total += entry_fee
             pnl = realized + fee_total
             pnl_percent = (
                 (fill_px - pm.entry_price) / pm.entry_price * 100
@@ -1613,10 +1700,23 @@ class TradingBot:
                 pnl=pnl,
                 reason="reconcile_bills",
                 extra=f"realized={realized:+.6f}, fee={fee_total:+.6f}, "
-                f"fills={fills}, pnl≈{pnl_percent:+.2f}%",
+                f"fills={fills}, pnl≈{pnl_percent:+.2f}%, "
+                f"entry_fee_complete={entry_fee_complete}, "
+                f"quantity_verified={bool(sized_fills)}",
             )
         except Exception as e:
-            logger.debug("[真实PnL] 记录失败 (不影响主流程): %s", e)
+            logger.warning("[真实PnL] 记录失败 (不影响主流程): %s", e)
+
+    @staticmethod
+    def _note_channel_skip(
+        market_data: Dict[str, Any], channel: str, reason: str
+    ) -> Optional[ExecutionResult]:
+        """记录独立通道已触发的阻断，保持原先不执行交易的返回值。"""
+        market_data.setdefault("entry_channel_audit", {})[channel] = {
+            "reason": reason,
+            "result": "skipped",
+        }
+        return None
 
     async def _maybe_oversold_bottom_buy(
         self, market_data: Dict[str, Any], current_price: float
@@ -1696,7 +1796,9 @@ class TradingBot:
                 self._oversold_buy_counts.get(today, 0),
                 cfg.oversold_buy_daily_limit,
             )
-            return None
+            return self._note_channel_skip(
+                market_data, "oversold", "channel_daily_limit"
+            )
 
         # 既有门禁复用 (与 BUY 分支同口径)
         if self._drawdown_status is not None and self._drawdown_status.halted:
@@ -1704,18 +1806,18 @@ class TradingBot:
                 "[超卖抄底] 技术条件满足但回撤总闸生效 → 跳过 (回撤 %.1f%%)",
                 self._drawdown_status.drawdown * 100,
             )
-            return None
+            return self._note_channel_skip(market_data, "oversold", "drawdown_halted")
         cooldown = cfg.post_close_cooldown_minutes
         if cooldown > 0 and self.position_manager.is_in_post_close_cooldown(cooldown):
             logger.info("[超卖抄底] 技术条件满足但处于平仓后冷却期 → 跳过")
-            return None
+            return self._note_channel_skip(market_data, "oversold", "cooldown")
         daily_limit = cfg.daily_open_limit
         if daily_limit > 0 and self._daily_open_counts.get(today, 0) >= daily_limit:
             logger.info(
                 "[超卖抄底] 技术条件满足但已达每日开仓上限 (%d笔) → 跳过",
                 daily_limit,
             )
-            return None
+            return self._note_channel_skip(market_data, "oversold", "daily_limit")
 
         atr_percent = (market_data.get("technical") or {}).get("atr_percent")
 
@@ -1810,7 +1912,7 @@ class TradingBot:
                 self._climax_short_counts.get(today, 0),
                 cfg.climax_short_daily_limit,
             )
-            return None
+            return self._note_channel_skip(market_data, "climax", "channel_daily_limit")
 
         # 既有门禁复用 (与 BUY 分支同口径)
         if self._drawdown_status is not None and self._drawdown_status.halted:
@@ -1818,18 +1920,18 @@ class TradingBot:
                 "[高潮做空] 技术条件满足但回撤总闸生效 → 跳过 (回撤 %.1f%%)",
                 self._drawdown_status.drawdown * 100,
             )
-            return None
+            return self._note_channel_skip(market_data, "climax", "drawdown_halted")
         cooldown = cfg.post_close_cooldown_minutes
         if cooldown > 0 and self.position_manager.is_in_post_close_cooldown(cooldown):
             logger.info("[高潮做空] 技术条件满足但处于平仓后冷却期 → 跳过")
-            return None
+            return self._note_channel_skip(market_data, "climax", "cooldown")
         daily_limit = cfg.daily_open_limit
         if daily_limit > 0 and self._daily_open_counts.get(today, 0) >= daily_limit:
             logger.info(
                 "[高潮做空] 技术条件满足但已达每日开仓上限 (%d笔) → 跳过",
                 daily_limit,
             )
-            return None
+            return self._note_channel_skip(market_data, "climax", "daily_limit")
 
         # 做空 R/R (复用 integrator 的计算器; 支撑/阻力由市场结构附加到 market_data)
         technical = market_data.get("technical") or {}
@@ -1886,7 +1988,9 @@ class TradingBot:
                     htf_ai or "n/a",
                     htf_sma,
                 )
-                return None
+                return self._note_channel_skip(
+                    market_data, "climax", "htf_misalignment"
+                )
             if htf_ai == "unknown" and htf_sma == "unknown":
                 logger.warning(
                     "[高潮做空] HTF 对齐检查数据不足 (AI层与SMA均无法判定 4h 结构), "
@@ -2089,7 +2193,7 @@ class TradingBot:
                 atr_percent * 100,
                 max_atr * 100,
             )
-            return None
+            return self._note_channel_skip(market_data, "trend", "high_volatility")
 
         high_history = market_data.get("high_history") or []
         low_history = market_data.get("low_history") or []
@@ -2125,7 +2229,7 @@ class TradingBot:
                     htf,
                     side,
                 )
-                return None
+                return self._note_channel_skip(market_data, "trend", "htf_misalignment")
 
         # 2026-11-26 P1-7: 端点禁追——价格在 24h 极值内侧 x% 内 (区间末端
         # 拐头区) 跳过; 突破极值之外 (新低点/新高点) 是趋势延续, 放行。
@@ -2164,11 +2268,11 @@ class TradingBot:
                 side,
                 self._drawdown_status.drawdown * 100,
             )
-            return None
+            return self._note_channel_skip(market_data, "trend", "drawdown_halted")
         cooldown = cfg.post_close_cooldown_minutes
         if cooldown > 0 and self.position_manager.is_in_post_close_cooldown(cooldown):
             logger.info("[趋势跟踪] 技术条件满足(%s) 但处于平仓后冷却期 → 跳过", side)
-            return None
+            return self._note_channel_skip(market_data, "trend", "cooldown")
         daily_limit = cfg.daily_open_limit
         if daily_limit > 0 and self._daily_open_counts.get(today, 0) >= daily_limit:
             logger.info(
@@ -2176,7 +2280,7 @@ class TradingBot:
                 side,
                 daily_limit,
             )
-            return None
+            return self._note_channel_skip(market_data, "trend", "daily_limit")
         if self._trend_follow_counts.get(today, 0) >= cfg.trend_follow_daily_limit:
             logger.info(
                 "[趋势跟踪] 技术条件满足(%s) 但本通道今日已触发 %d 次 (上限 %d) → 跳过",
@@ -2184,7 +2288,7 @@ class TradingBot:
                 self._trend_follow_counts.get(today, 0),
                 cfg.trend_follow_daily_limit,
             )
-            return None
+            return self._note_channel_skip(market_data, "trend", "channel_daily_limit")
 
         # ---- 止损价: 24h 摆动点 ∓ 0.5×ATR(1h), 距离上限 max_stop_pct ----
         # atr_percent 为 0~1 比率 (见 utils/technical/volatility.py), 直接乘价格得 ATR 绝对值
@@ -2556,8 +2660,8 @@ class TradingBot:
                 f"杠杆={self.config.exchange.leverage}x, 模拟订单ID={order_id}"
             )
             logger.info(
-                f"[模拟交易] 提示: 切换实盘需设置 TEST_MODE=false + "
-                f"REAL_TRADING_CONFIRMED=true + RUNTIME_ENVIRONMENT=prod"
+                "[模拟交易] 提示: 切换实盘需设置 TEST_MODE=false + "
+                "REAL_TRADING_CONFIRMED=true + RUNTIME_ENVIRONMENT=prod"
             )
             return True
 

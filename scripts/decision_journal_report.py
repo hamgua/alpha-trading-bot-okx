@@ -117,6 +117,31 @@ def agg_by(
     return rows
 
 
+def blocked_opportunity_rows(cycles: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按阻断原因统计方向性前向毛收益，不能当作交易净收益。"""
+    shadow = []
+    for cycle in cycles:
+        action = str((cycle.get("execution") or {}).get("action") or "")
+        signal = str(cycle.get("final") or "").upper()
+        if not action.startswith("blocked_") or signal not in ("BUY", "SELL", "SHORT"):
+            continue
+        row = dict(cycle)
+        fwd = cycle.get("forward_return_4h")
+        if fwd is not None:
+            import math
+
+            try:
+                directional = float(fwd) * (1 if signal == "BUY" else -1)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(directional):
+                continue
+            row["forward_return_4h"] = directional
+            row["direction_correct_4h"] = directional > 0
+        shadow.append(row)
+    return agg_by(shadow, lambda c: str(c["execution"]["action"]))
+
+
 def _print_table(title: str, rows: List[Dict[str, Any]]) -> None:
     print(f"\n== {title} ==")
     if not rows:
@@ -177,7 +202,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     _print_table("LLM 信号", agg_by(cycles, llm_key))
     _print_table("最终信号", agg_by(trusted, final_key))
+    _print_table(
+        "开仓/交易门禁阻断影子统计（方向毛收益，未计手续费、滑点和止损路径）",
+        blocked_opportunity_rows(trusted),
+    )
+    _print_table(
+        "执行结果分布（含 HOLD、错误与独立通道结果）",
+        agg_by(
+            cycles, lambda c: str((c.get("execution") or {}).get("action", "unknown"))
+        ),
+    )
 
+    channel_skips = [
+        {"channel_reason": f"{channel}/{audit.get('reason', 'unknown')}"}
+        for cycle in cycles
+        for channel, audit in (cycle.get("entry_channel_audit") or {}).items()
+        if isinstance(audit, dict) and audit.get("result") == "skipped"
+    ]
+    _print_table(
+        "独立通道阻断分布（次数统计，无方向收益推断）",
+        agg_by(channel_skips, lambda c: c["channel_reason"]),
+    )
     blocked = [
         c
         for c in trusted

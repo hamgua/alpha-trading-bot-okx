@@ -108,6 +108,7 @@ async def test_record_realized_pnl_from_bills(tmp_path: Path) -> None:
                 "side": "sell",
                 "ts": str(now_ms + 1_000),
                 "fillPx": "60779.1",
+                "fillSz": "0.01",
                 "realizedPnl": "-0.030",
                 "fee": "-0.005",
             },
