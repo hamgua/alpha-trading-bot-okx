@@ -5,7 +5,7 @@
 import json
 import re
 import logging
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Dict, Any
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +159,43 @@ class ResponseParser:
 def parse_response(response: str) -> Tuple[str, Optional[int]]:
     """便捷函数"""
     return ResponseParser.parse(response)
+
+
+def extract_decision_details(response: str) -> Dict[str, Any]:
+    """提取 LLM 决策细节字段（2026-12-21 建议 1: 信号可观测性）。
+
+    prompt 要求模型输出 reason/hold_reason/position_action/三向 score，
+    但此前全部被丢弃，导致无法从日志定位"为什么恒 hold"。
+    本函数仅做观测提取，不影响信号解析路径（零回归）：
+    - 非法/空响应 → {}
+    - JSON 合法但 signal 缺失/非法 → 仍尽力提取其余字段
+    """
+    text = (response or "").strip()
+    if not text:
+        return {}
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?", "", text).strip()
+        text = re.sub(r"```$", "", text).strip()
+    if not text.startswith("{"):
+        return {}
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+
+    details: Dict[str, Any] = {}
+    for key in ("reason", "hold_reason", "position_action"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            details[key] = value.strip()
+    for key in ("long_score", "short_score", "close_score"):
+        value = payload.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            details[key] = int(value)
+    return details
 
 
 def extract_signal(response: str) -> str:

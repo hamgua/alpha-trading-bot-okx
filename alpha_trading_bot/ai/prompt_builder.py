@@ -180,7 +180,15 @@ class PromptBuilder:
         # 获取市场结构信息（由 integrator 附加到 market_data）
         mkt_structure = market_data.get("market_structure", "")
         mkt_direction = market_data.get("market_structure_direction", "")
-        mkt_rr = market_data.get("risk_reward_ratio", 0)
+        # 2026-12-21 建议 3: 做多 R/R 改用执行层同款 ATR 口径
+        # (long_risk_reward_ratio, 由 integrator 无条件计算); 结构口径降级为
+        # 参照行。背景: 旧版 prompt 展示结构口径 R/R (底部区几何伪影可达 6.5+,
+        # 回放甚至 81.38), 而执行层 R/R 过滤用 ATR 口径 (同周期仅 0.15),
+        # 模型被矛盾数字引导后信号仍被过滤按掉。
+        mkt_rr_structure = float(market_data.get("risk_reward_ratio", 0) or 0)
+        mkt_rr = (
+            float(market_data.get("long_risk_reward_ratio", 0) or 0) or mkt_rr_structure
+        )
         mkt_short_rr = market_data.get("short_risk_reward_ratio", 0)
         mkt_support = market_data.get("nearest_support", 0)
         mkt_resistance = market_data.get("nearest_resistance", 0)
@@ -256,6 +264,7 @@ class PromptBuilder:
             mkt_structure=mkt_structure,
             mkt_direction=mkt_direction,
             mkt_rr=mkt_rr,
+            mkt_rr_structure=mkt_rr_structure,
             mkt_short_rr=mkt_short_rr,
             mkt_support=mkt_support,
             mkt_resistance=mkt_resistance,
@@ -302,6 +311,7 @@ class PromptBuilder:
         mkt_structure: str = "",
         mkt_direction: str = "",
         mkt_rr: float = 0.0,
+        mkt_rr_structure: float = 0.0,
         mkt_short_rr: float = 0.0,
         mkt_support: float = 0.0,
         mkt_resistance: float = 0.0,
@@ -368,6 +378,14 @@ class PromptBuilder:
         # 构建市场结构信息字符串
         mkt_structure_info = ""
         if mkt_structure and mkt_direction:
+            # 2026-12-21 建议 3: 做多 R/R 主展示值=执行层 ATR 口径;
+            # 结构口径与展示值不同时追加参照行 (相同/缺失时不输出, 零回归)。
+            rr_ref_line = ""
+            if mkt_rr_structure > 0 and abs(mkt_rr_structure - mkt_rr) > 1e-9:
+                rr_ref_line = (
+                    f"- 结构参照R/R(摆动高低点口径, 仅供结构判断, "
+                    f"不作为入场门禁): {mkt_rr_structure:.2f}\n"
+                )
             mkt_structure_info = f"""
 【市场结构分析】（基于摆动高/低点自动分析）
 - 结构类型: {mkt_structure}（bullish=上涨, bearish=下跌, sideways=震荡）
@@ -376,7 +394,7 @@ class PromptBuilder:
 - 阻力位: {mkt_resistance:.2f}
 - 做多风险收益比(long R/R): {mkt_rr:.2f}（>2.0为良好，>3.0为优质）
 - 做空风险收益比(short R/R): {mkt_short_rr:.2f}（>1.2可观察，>2.0为良好）
-- 建议仓位系数: {mkt_pos_factor:.2f}
+{rr_ref_line}- 建议仓位系数: {mkt_pos_factor:.2f}
 """
 
         # 暴跌反弹行情提示（在 build() 中已预计算，直接使用传入的 crash_bounce_guide）
@@ -386,8 +404,17 @@ class PromptBuilder:
             provider_hint = "【Kimi模式】在满足基本条件时应积极买入，长期持币收益更高"
         elif provider == "deepseek":
             provider_hint = "【Deepseek模式】低位区间应积极买入，把握反弹机会"
+        else:
+            # 2026-12-21 建议 2: qwen_self_built 等默认 provider 此前无任何
+            # 积极性引导 (仅 kimi/deepseek 有), 叠加"宁缺毋滥"人设 →
+            # 12-14~12-21 回放 1066/1067 次 hold。补齐对称的积极引导。
+            provider_hint = (
+                "【积极性引导】当市场结构方向明确(long/short)且对应 R/R 达标时，"
+                "应果断给出 buy/short 信号，而非继续观望；"
+                "HOLD 仅用于指标真正冲突、R/R 不达标或暴跌保护期。"
+            )
 
-        return f"""你是一位拥有10年加密货币交易经验的资深交易员，精通技术分析、市场结构研判和风险管理。你的交易哲学是：耐心等待最佳入场时机，精准出击；宁缺毋滥，不符合风险收益比的交易坚决不做；让利润奔跑，亏损果断止损。
+        return f"""你是一位拥有10年加密货币交易经验的资深交易员，精通技术分析、市场结构研判和风险管理。你的交易哲学是：耐心等待最佳入场时机，精准出击；条件符合且风险收益比达标时果断出击，不符合时坚决不做；让利润奔跑，亏损果断止损。
 
 【当前持仓状态】
 - 持仓方向: {pos_side}

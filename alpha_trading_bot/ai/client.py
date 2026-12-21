@@ -33,7 +33,7 @@ from .integrator_config import IntegrationConfig
 from .jev.fast_lane import JevFastLane
 from .prompt_builder import build_prompt
 from .providers import get_provider_config
-from .response_parser import parse_response
+from .response_parser import extract_decision_details, parse_response
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,30 @@ def _redact_sensitive_text(text: str, max_length: int = 240) -> str:
     if len(sanitized) > max_length:
         sanitized = sanitized[:max_length] + "..."
     return sanitized
+
+
+def format_decision_details(details: Dict[str, Any]) -> str:
+    """格式化 LLM 决策细节为单行日志（2026-12-21 建议 1: 信号可观测性）。
+
+    背景: 12-14~12-21 归因发现 qwen 1066/1067 次 hold 但 reason/hold_reason
+    全部被丢弃, 无法定位模型观望的具体理由。空 details → 空串(不打日志)。
+    """
+    if not details:
+        return ""
+    parts = []
+    if details.get("reason"):
+        parts.append(f"reason={details['reason']}")
+    if details.get("hold_reason"):
+        parts.append(f"hold_reason={details['hold_reason']}")
+    scores = []
+    for key, label in (("long_score", "L"), ("short_score", "S"), ("close_score", "C")):
+        if key in details:
+            scores.append(f"{label}={details[key]}")
+    if scores:
+        parts.append("scores[" + "/".join(scores) + "]")
+    if details.get("position_action"):
+        parts.append(f"action={details['position_action']}")
+    return " ".join(parts)
 
 
 # 信号分布统计（全局计数器）- 用于监控信号多样性
@@ -557,6 +581,12 @@ class AIClient:
             f"[AI响应] 提供商={self._provider_label(provider)}, 信号={signal}, "
             f"置信度={confidence}% (归一化={confidence_normalized})"
         )
+        # 2026-12-21 建议 1: 记录 LLM 决策理由与三向评分 (原实现丢弃)
+        decision_line = format_decision_details(extract_decision_details(response))
+        if decision_line:
+            logger.info(
+                f"[AI决策细节] 提供商={self._provider_label(provider)}, {decision_line}"
+            )
         return signal, confidence_normalized
 
     async def _get_fusion_signal(
@@ -628,6 +658,14 @@ class AIClient:
                     f"[AI响应] {self._provider_label(provider)}: "
                     f"信号={signal}, 置信度={conf_str}"
                 )
+                # 2026-12-21 建议 1: 融合模式同样记录决策细节
+                decision_line = format_decision_details(
+                    extract_decision_details(response)
+                )
+                if decision_line:
+                    logger.info(
+                        f"[AI决策细节] {self._provider_label(provider)}: {decision_line}"
+                    )
             except Exception as e:
                 logger.error(f"[AI解析错误] {provider}: {e}")
                 failed_providers.append(provider)
