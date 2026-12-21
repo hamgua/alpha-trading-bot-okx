@@ -701,6 +701,7 @@ class AISignalIntegrator:
                     support=structure_result.nearest_support,
                     resistance=structure_result.nearest_resistance,
                     atr_percent=atr_percent,
+                    structure_direction=structure_result.suggested_direction,
                 )
                 market_data["short_risk_reward_ratio"] = short_rr_result.rr_ratio
 
@@ -719,6 +720,7 @@ class AISignalIntegrator:
                             support=structure_result.nearest_support,
                             resistance=structure_result.nearest_resistance,
                             atr_percent=atr_percent,
+                            structure_direction=structure_result.suggested_direction,
                         )
                         market_data["long_risk_reward_ratio"] = rr_result.rr_ratio
                     except Exception as e:

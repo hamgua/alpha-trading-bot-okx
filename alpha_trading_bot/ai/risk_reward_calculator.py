@@ -68,6 +68,7 @@ class RiskRewardCalculator:
         resistance: float,
         atr_percent: float = 0.0,
         atr_value: float = 0.0,
+        structure_direction: str = "",
     ) -> RiskRewardResult:
         """
         计算做多场景的风险收益比
@@ -78,6 +79,9 @@ class RiskRewardCalculator:
             resistance: 阻力位
             atr_percent: ATR百分比
             atr_value: ATR绝对值
+            structure_direction: 市场结构建议方向 (long/short/none, 2026-12-21)。
+                仅用于日志对齐标注: 与本侧相反时追加"仅参照"提示,
+                不影响任何计算结果与 should_trade 逻辑语义。
 
         Returns:
             RiskRewardResult: 风险收益比计算结果
@@ -136,6 +140,7 @@ class RiskRewardCalculator:
             f"[R/R计算] 做多: R/R={rr_ratio:.2f}({quality}), "
             f"止损={stop_loss_price:.2f}, 止盈={take_profit_price:.2f}, "
             f"仓位系数={position_factor:.2f}, 建议={'交易' if should_trade else '跳过'}"
+            f"{self._direction_note('long', structure_direction)}"
         )
 
         return result
@@ -146,6 +151,7 @@ class RiskRewardCalculator:
         support: float,
         resistance: float,
         atr_percent: float = 0.0,
+        structure_direction: str = "",
     ) -> RiskRewardResult:
         """
         计算做空场景的风险收益比
@@ -155,6 +161,8 @@ class RiskRewardCalculator:
             support: 支撑位
             resistance: 阻力位
             atr_percent: ATR百分比
+            structure_direction: 市场结构建议方向 (long/short/none, 2026-12-21)。
+                仅用于日志对齐标注, 语义同 calculate_for_long。
 
         Returns:
             RiskRewardResult: 风险收益比计算结果
@@ -203,9 +211,23 @@ class RiskRewardCalculator:
             f"[R/R计算] 做空: R/R={rr_ratio:.2f}({quality}), "
             f"止损={stop_loss_price:.2f}, 止盈={take_profit_price:.2f}, "
             f"仓位系数={position_factor:.2f}, 建议={'交易' if should_trade else '跳过'}"
+            f"{self._direction_note('short', structure_direction)}"
         )
 
         return result
+
+    @staticmethod
+    def _direction_note(side: str, structure_direction: str) -> str:
+        """结构方向与本侧相反时的日志标注 (2026-12-21, 纯展示)。
+
+        背景: 12-21 11:48 周期结构方向=short, "做多 建议=交易" 与最终
+        HOLD 并排出现造成困惑。"建议=交易"仅是该侧 R/R 数值评级
+        (should_trade 另承担 BUY 信号过滤逻辑, 不可为展示改写),
+        故仅在逆势侧日志追加"仅参照"标注; 方向一致/未知/none 不输出。
+        """
+        if structure_direction in ("long", "short") and structure_direction != side:
+            return f" [注意: 与结构方向{structure_direction}相反, 仅参照]"
+        return ""
 
     def _evaluate_rr(
         self, rr_ratio: float
