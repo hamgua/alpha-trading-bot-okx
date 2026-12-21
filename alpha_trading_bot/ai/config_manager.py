@@ -50,6 +50,7 @@ from alpha_trading_bot.config.thresholds import (
     BUY_SUPPORT_POSITION_FACTOR,
     BUY_CONFIRMATION_CONSECUTIVE_UP,
     BUY_CONFIRMATION_POSITION_FACTOR,
+    TREND_CONFIRM_FLIP_MIN_TREND_STRENGTH,
     SIGNAL_CONFIDENCE_FLOOR,
     SIGNAL_CONFIDENCE_CEILING,
     SIGNAL_RAPID_CHANGE_THRESHOLD,
@@ -119,6 +120,8 @@ class BuyConditionsConfig:
     confirmation_consecutive_up: int = BUY_CONFIRMATION_CONSECUTIVE_UP
     confirmation_rsi_max: float = RSI_BUY_CONFIRM_MAX
     confirmation_position_factor: float = BUY_CONFIRMATION_POSITION_FACTOR
+    # 2026-12-21 亏损归因: 无趋势环境门槛 (与 BuyConditions 同名语义)
+    confirmation_trend_strength_min: float = TREND_CONFIRM_FLIP_MIN_TREND_STRENGTH
 
 
 @dataclass

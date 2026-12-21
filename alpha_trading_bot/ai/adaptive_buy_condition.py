@@ -48,6 +48,7 @@ from alpha_trading_bot.config.thresholds import (
     BUY_SUPPORT_MOMENTUM_MIN,
     BUY_SUPPORT_POSITION_FACTOR,
     BUY_CONFIRMATION_CONSECUTIVE_UP,
+    TREND_CONFIRM_FLIP_MIN_TREND_STRENGTH,
     BUY_CONFIRMATION_POSITION_FACTOR,
 )
 
@@ -83,6 +84,9 @@ class BuyConditions:
     confirmation_consecutive_up: int = BUY_CONFIRMATION_CONSECUTIVE_UP
     confirmation_rsi_max: float = RSI_BUY_CONFIRM_MAX
     confirmation_position_factor: float = BUY_CONFIRMATION_POSITION_FACTOR
+    # 2026-12-21 亏损归因: 无趋势环境门槛——趋势强度低于此值时
+    # trend_confirmation 模式强制不通过 ("连续N根15m上涨"属噪声级信号)。
+    confirmation_trend_strength_min: float = TREND_CONFIRM_FLIP_MIN_TREND_STRENGTH
 
     # 突破确认买入模式参数（新增）
     breakout_enabled: bool = True
@@ -632,6 +636,12 @@ class AdaptiveBuyCondition:
 
         mode_passed = passed >= 2 and consecutive_up >= 2
 
+        # 2026-12-21 亏损归因修复: 无趋势环境门槛。趋势强度 < 门槛时
+        # (如事故案例 0.08), "连续N攨15m上涨"只是噪声, 强制不通过,
+        # 把 HOLD→BUY 翻转的裁决权交回 AI 与其余模式。
+        trend_env_ok = trend_strength >= c.confirmation_trend_strength_min
+        mode_passed = mode_passed and trend_env_ok
+
         final_confidence = max(min(base_confidence + pass_rate * 0.05, 0.95), 0.52)
         # 2026-12-04: 未通过检查时置信度打折——12-01/02 回放显示 trend_confirmation
         # 在 281 次评估中被选中 130 次, 失败原因集中在"连续0/1上涨"; 其未通过
@@ -649,7 +659,17 @@ class AdaptiveBuyCondition:
             "pass_rate": pass_rate,
             "consecutive_up": consecutive_up,
             "position_factor": c.confirmation_position_factor,
-            "reason": f"趋势确认: 连续{consecutive_up}上涨, {passed}/{len(checks)}条件通过, 仓位系数={c.confirmation_position_factor}",
+            "reason": (
+                f"趋势确认: 连续{consecutive_up}上涨, "
+                f"{passed}/{len(checks)}条件通过, "
+                f"仓位系数={c.confirmation_position_factor}"
+                + (
+                    ""
+                    if trend_env_ok
+                    else f"; 趋势强度{trend_strength:.2f}<"
+                    f"{c.confirmation_trend_strength_min:.2f}无趋势环境禁止翻转"
+                )
+            ),
         }
 
     def _check_breakout_confirmation_mode(

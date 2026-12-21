@@ -317,6 +317,18 @@ BUY_SUPPORT_POSITION_FACTOR = 0.7
 #   - ai/adaptive_buy_condition.py: BuyConditions.confirmation_consecutive_up (第62行)
 BUY_CONFIRMATION_CONSECUTIVE_UP = 3
 
+# 趋势确认模式翻转的最低趋势强度（2026-12-21 亏损归因修复, 默认 0.12）
+# 事故: 12-21 15:03 趋势强度仅 0.08 (无趋势环境), trend_confirmation 仅凭
+# "连绪3攠15m上涨" 翻转出 BUY(73.3%), 否决了 AI 明确 HOLD (hold_reason:
+# 趋势强度仅0.08属震荡、MACD空头、R/R不达标), 经封顶压线 65.0% 过 0.65
+# 门禁开多 45878.4, 1 小时后市场 -2%, 16:17 离场 -0.55%。
+# 无趋势环境下 "连续N根15m上涨" 属噪声级信号, 门槛以下禁止该模式通过。
+# 引用方:
+#   - ai/adaptive_buy_condition.py: BuyConditions.confirmation_trend_strength_min
+TREND_CONFIRM_FLIP_MIN_TREND_STRENGTH = float(
+    os.getenv("TREND_CONFIRM_FLIP_MIN_TREND_STRENGTH", "0.12")
+)
+
 # 趋势确认模式仓位系数（默认 0.8）
 # 引用方:
 #   - ai/config_manager.py: BuyConditionsConfig.confirmation_position_factor (第85行)
