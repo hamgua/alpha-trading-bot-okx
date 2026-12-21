@@ -320,26 +320,29 @@ class TestAtrBasedGateRelief:
 
 
 class TestFlipConfidenceCap:
-    """技术翻转 BUY/SHORT 最终置信度 ≤ 0.60; AI 原生信号不受限。"""
+    """技术翻转 BUY/SHORT 最终置信度 ≤ 0.65 (2026-12-21 与门禁对齐);
+    AI 原生信号不受限。"""
 
     def test_flip_with_rule_bonus_capped(self) -> None:
-        """回放 13:43: AI HOLD 55% + 翻转 + "+15% 严重超卖" 规则加成
-        → 61.8% → 封顶 0.60。"""
+        """翻转 + 大幅规则加成 → 超 0.65 封顶。
+
+        注: 11-24 回放的 61.8% (HOLD 55% + 15% 加成) 在新配置下不再被封顶,
+        改由 0.65 开仓门禁拦截 (61.8% < 0.65), 保护语义不变。"""
         integ = _make_integrator("oversold_rebound", 0.40)
 
-        def _bonus_15pct(
+        def _bonus_25pct(
             market_data, original_confidence, original_can_buy, buy_mode, original_signal
         ):
             return SimpleNamespace(
-                adjusted_confidence=original_confidence + 0.15,
+                adjusted_confidence=original_confidence + 0.25,
                 should_buy=True,
                 price_level="mid",
-                adjustment_reason="严重超卖(RSI<25): 置信度+15%",
+                adjustment_reason="严重超卖(RSI<25): 置信度+25%",
                 penalty_applied=False,
             )
 
         integ.high_price_optimizer.optimize_high_price_buy.side_effect = (
-            _bonus_15pct
+            _bonus_25pct
         )
         result = integ.process(
             {
@@ -351,8 +354,42 @@ class TestFlipConfidenceCap:
             original_confidence=0.55,
         )
         assert result.final_signal == "BUY"
-        assert result.final_confidence <= 0.60 + 1e-9
+        assert result.final_confidence <= 0.65 + 1e-9
         assert any("封顶" in a for a in result.adjustments_made)
+
+    def test_flip_618_not_capped_but_gate_blocked(self) -> None:
+        """11-24 亏损案例区间的回放: 翻转置信度 60% (< 0.65) 不再被封顶,
+        但仍低于开仓门禁 0.65 → 执行层 blocked_low_confidence 仍拦截。
+        (旧配置 0.60 封顶会把它压到 0.60, 新配置下保护改由门禁承担。"""
+        integ = _make_integrator("oversold_rebound", 0.40)
+
+        def _bonus_5pct(
+            market_data, original_confidence, original_can_buy, buy_mode, original_signal
+        ):
+            return SimpleNamespace(
+                adjusted_confidence=original_confidence + 0.05,
+                should_buy=True,
+                price_level="mid",
+                adjustment_reason="严重超卖(RSI<25): 置信度+5%",
+                penalty_applied=False,
+            )
+
+        integ.high_price_optimizer.optimize_high_price_buy.side_effect = (
+            _bonus_5pct
+        )
+        result = integ.process(
+            {
+                "price": 60685.0,
+                "price_history": [60600.0] * 20,
+                "technical": {"rsi": 21.4, "atr_percent": 0.0107, "price_history": [60600.0] * 20},
+            },
+            original_signal="hold",
+            original_confidence=0.55,
+        )
+        assert result.final_signal == "BUY"
+        # 不再触发封顶 (60% < 0.65), 但仍低于开仓门禁 → 由门禁拦截
+        assert not any("封顶" in a for a in result.adjustments_made)
+        assert result.final_confidence < 0.65
 
     def test_native_ai_buy_not_capped(self) -> None:
         """AI 原生 BUY 0.70 → 不受翻转封顶约束 (保持高置信路径)。"""
@@ -371,7 +408,7 @@ class TestFlipConfidenceCap:
         assert not any("封顶" in a for a in result.adjustments_made)
 
     def test_flip_below_cap_unchanged(self) -> None:
-        """翻转后置信度 0.55 < 0.60 → 不触发封顶 (零回归)。"""
+        """翻转后置信度低于封顶 → 不触发封顶 (零回归)。"""
         integ = _make_integrator("oversold_rebound", 0.40)
         result = integ.process(
             {

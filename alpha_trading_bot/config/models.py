@@ -133,6 +133,13 @@ class TradingConfig:
     risk_drawdown_halt: float = 0.30  # 回撤停机阈值：权益相对高水位回撤≥30% 禁止新开仓
     risk_per_trade_max: float = 0.10  # 单笔风险上限：止损触发预期亏损 ≤ 账户 10%
     risk_resume: bool = False  # 手动恢复：RISK_RESUME=true 或 1 + 重启后清除停机状态
+    # ---- 回撤总闸条件式自动恢复（2026-12-21 spec: drawdown-auto-resume）----
+    # 背景: 12-07 停机闩至 12-21 仍靠人工 RISK_RESUME 解锁, 8 天零交易。
+    # 停机中且回撤回落到 max_dd 以内、停机满 min_hours → 自动清闩
+    # (高水位保留; 再回撤 ≥ 阈值重新上闩)。
+    risk_drawdown_auto_resume: bool = True  # DRAWDOWN_AUTO_RESUME
+    risk_drawdown_auto_resume_max_dd: float = 0.10  # 自动解锁回撤回落线
+    risk_drawdown_auto_resume_min_hours: float = 72.0  # 停机稳定期(防抖动)
     # ---- 执行层置信度门禁（2026-10-08 手续费出血修复 / P0-1）----
     # BUY 开仓 / SELL 平仓仅在最终置信度 >= 门禁时执行（0=关闭该门禁）。
     # 证据: 4 天 8 个往返信号毛利 +$0.0005 / 手续费 -$0.1351；8 笔 SELL
@@ -949,6 +956,16 @@ class Config:
                 risk_drawdown_halt=float(os.getenv("RISK_DRAWDOWN_HALT", "0.30")),
                 risk_per_trade_max=float(os.getenv("RISK_PER_TRADE_MAX", "0.10")),
                 risk_resume=os.getenv("RISK_RESUME", "false").lower() in ("true", "1"),
+                risk_drawdown_auto_resume=os.getenv(
+                    "DRAWDOWN_AUTO_RESUME", "true"
+                ).lower()
+                in ("true", "1"),
+                risk_drawdown_auto_resume_max_dd=float(
+                    os.getenv("DRAWDOWN_AUTO_RESUME_MAX_DD", "0.10")
+                ),
+                risk_drawdown_auto_resume_min_hours=float(
+                    os.getenv("DRAWDOWN_AUTO_RESUME_MIN_HOURS", "72")
+                ),
                 min_confidence_open=float(os.getenv("MIN_CONFIDENCE_OPEN", "0.65")),
                 min_confidence_close=float(os.getenv("MIN_CONFIDENCE_CLOSE", "0.70")),
                 daily_open_limit=int(os.getenv("DAILY_OPEN_LIMIT", "2")),

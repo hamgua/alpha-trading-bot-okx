@@ -48,10 +48,14 @@ class TradingBot:
         self.position_manager = PositionManager(config)
         self._stop_loss_manager: Optional[StopLossManager] = None
 
-        # P1 回撤停机总闸（30% 回撤禁止新开仓；高水位持久化，手动恢复）
+        # P1 回撤停机总闸（30% 回撤禁止新开仓；高水位持久化）
+        # 恢复: 手动 RISK_RESUME 或条件式自动恢复 (2026-12-21 spec)
         self._drawdown_guard = DrawdownGuard(
             threshold=self.config.trading.risk_drawdown_halt,
             resume=self.config.trading.risk_resume,
+            auto_resume=self.config.trading.risk_drawdown_auto_resume,
+            auto_resume_max_drawdown=self.config.trading.risk_drawdown_auto_resume_max_dd,
+            auto_resume_min_hours=self.config.trading.risk_drawdown_auto_resume_min_hours,
         )
         self._drawdown_status: Optional[DrawdownStatus] = None
 

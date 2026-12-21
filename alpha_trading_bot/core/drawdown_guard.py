@@ -4,7 +4,12 @@
   已持仓继续由止损管理，不受影响。
 - 高水位持久化到 data/trading_state/drawdown_baseline.json（进程重启不重置，
   避免"亏损后重启重置基准"漏洞）。
-- 恢复仅手动：RISK_RESUME=1 + 重启（自动恢复 = 让失效策略继续亏）。
+- 恢复两条路径：
+  1) 手动：RISK_RESUME=1 + 重启；
+  2) 自动（2026-12-21 spec: drawdown-auto-resume）：停机中且回撤回落到
+     auto_resume_max_drawdown 以内、停机时长 ≥ auto_resume_min_hours →
+     自动清闩（高水位保留，再回撤 ≥ 阈值会重新上闩）。回落线 + 稳定期
+     双条件用于防止"跌 30% → 短暂反弹即重开"的抖动。
 - equity <= 0（get_balance API 失败返回 0.0）视为无效读取，跳过本轮检查。
 """
 
@@ -33,6 +38,7 @@ class DrawdownStatus:
     high_water: float  # 当前高水位
     just_tripped: bool  # 本轮刚触发停机
     skipped: bool  # equity<=0，本轮检查被跳过
+    auto_resumed: bool = False  # 本轮刚自动解除停机闩（2026-12-21）
 
 
 class DrawdownGuard:
@@ -46,9 +52,17 @@ class DrawdownGuard:
         self,
         threshold: float = 0.30,
         resume: bool = False,
+        auto_resume: bool = False,
+        auto_resume_max_drawdown: float = 0.10,
+        auto_resume_min_hours: float = 72.0,
         data_dir: Optional[Path] = None,
     ) -> None:
         self._threshold = threshold
+        # 条件式自动恢复（2026-12-21 spec）: 停机中回撤回落至回落线以内
+        # 且停机满稳定期 → 自动清闩。默认关闭，由配置显式开启。
+        self._auto_resume = auto_resume
+        self._auto_resume_max_drawdown = auto_resume_max_drawdown
+        self._auto_resume_min_hours = auto_resume_min_hours
         self._file = resolve_state_data_dir(data_dir) / BASELINE_FILENAME
         self._load()
         self._last_equity: Optional[float] = None
@@ -64,9 +78,16 @@ class DrawdownGuard:
                 # 磁盘仍保留停机闩，下次非 resume 启动会重新停机（风险保守方向）
                 self._halted_since = None
         elif self._halted_since is not None:
+            recovery_hint = (
+                "自动恢复条件: 回撤 ≤ %.0f%% 且停机 ≥ %.0f 小时"
+                % (self._auto_resume_max_drawdown * 100, self._auto_resume_min_hours)
+                if self._auto_resume
+                else "恢复需 RISK_RESUME=1 + 重启"
+            )
             logger.warning(
-                "[风控总闸] 从上次运行恢复停机状态（触发于 %s），新开仓继续禁止；恢复需 RISK_RESUME=1 + 重启",
+                "[风控总闸] 从上次运行恢复停机状态（触发于 %s），新开仓继续禁止；%s",
                 time.strftime("%Y-%m-%d %H:%M", time.localtime(self._halted_since)),
+                recovery_hint,
             )
 
     def check(self, equity: float) -> DrawdownStatus:
@@ -89,17 +110,48 @@ class DrawdownGuard:
         self._last_equity = equity
         self._last_drawdown = drawdown
         self._equity_valid = True
+        # 条件式自动恢复（2026-12-21 spec）: 停机中 + 回撤回落到回落线以内
+        # + 停机满稳定期 → 自动清闩。回落线 (< 停机阈值 30%) 保证"收复大部分
+        # 失地"才放行; 稳定期防止 V 型短暂反弹立即重开。清闩后照常走下方
+        # 上闩判定: 若回撤仍 ≥ 阈值会立即重新停机（断路器语义）。
+        auto_resumed = False
+        if (
+            self._halted_since is not None
+            and self._auto_resume
+            and drawdown <= self._auto_resume_max_drawdown
+            and (time.time() - self._halted_since) >= self._auto_resume_min_hours * 3600
+        ):
+            logger.warning(
+                "[风控总闸] AUTO-RESUME: 回撤 %.1f%% ≤ %.0f%% 且停机已 ≥ %.0f 小时，"
+                "自动解除停机（高水位 %.2f 保留；再回撤 ≥ %.0f%% 将重新停机）",
+                drawdown * 100,
+                self._auto_resume_max_drawdown * 100,
+                self._auto_resume_min_hours,
+                self._high_water,
+                self._threshold * 100,
+            )
+            self._halted_since = None
+            auto_resumed = True
         just_tripped = False
         if self._halted_since is None and drawdown >= self._threshold:
             self._halted_since = time.time()
             just_tripped = True
             logger.warning(
                 "[风控总闸] OPEN: 回撤 %.1f%% ≥ 阈值 %.0f%%，禁止新开仓"
-                "（高水位 %.2f → 当前权益 %.2f）；恢复需 RISK_RESUME=1 + 重启",
+                "（高水位 %.2f → 当前权益 %.2f）；%s",
                 drawdown * 100,
                 self._threshold * 100,
                 self._high_water,
                 equity,
+                (
+                    "自动恢复条件: 回撤 ≤ %.0f%% 且停机 ≥ %.0f 小时"
+                    % (
+                        self._auto_resume_max_drawdown * 100,
+                        self._auto_resume_min_hours,
+                    )
+                    if self._auto_resume
+                    else "恢复需 RISK_RESUME=1 + 重启"
+                ),
             )
         self._save()
         return DrawdownStatus(
@@ -108,6 +160,7 @@ class DrawdownGuard:
             high_water=self._high_water,
             just_tripped=just_tripped,
             skipped=False,
+            auto_resumed=auto_resumed,
         )
 
     def diagnostics(self) -> Dict[str, Any]:
