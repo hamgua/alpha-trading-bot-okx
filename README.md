@@ -1,102 +1,72 @@
 # Alpha Trading Bot OKX
 
-基于模块化架构的OKX加密货币交易机器人，支持AI驱动的自动化交易策略。
+基于模块化架构的OKX加密货币交易机器人，支持AI驱动的自动化交易策略，提供标准模式与ML自适应模式双引擎。
+
+> 当前版本：**v3.120.319**（2026-12）
 
 ## 特性
 
 ### 🚀 核心架构
-- **模块化架构** - 清晰的子包结构，易于维护和扩展
+- **双运行模式** - `standard` 标准模式（TradingBot v1，生产默认）/ `adaptive` 自适应模式（AdaptiveTradingBot v2，含 ML 学习），通过 `BOT_MODE` 或 `--mode` 切换
+- **精简重构** - v3.100 完成架构精简（~15,200行 → 核心精简），移除历史包袱模块，聚焦信号-决策-执行主链路
 - **异步处理** - 所有网络请求异步执行，提升性能
-- **插件化设计** - 策略、AI提供商可插拔扩展
-- **配置灵活** - 丰富的配置选项，支持多种交易场景
+- **阈值集中管理** - `config/thresholds.py` 作为唯一事实来源（Single Source of Truth），所有参数阈值集中定义
+- **状态持久化** - 高水位、日限计数、止损棘轮、决策日志均持久化，进程重启不重置、不产生"重启即清零"漏洞
 
 ### 🤖 AI信号增强
-- **多AI提供商支持** - Kimi、DeepSeek、Qwen、OpenAI、Gemini
-- **AI信号融合** - 共识/多数表决/置信度优先/加权平均策略
-- **智能缓存** - AI信号缓存15分钟，避免重复调用
-- **回退机制** - AI服务失败时自动切换备用提供商
-- **置信度评估** - 基于历史表现的AI可靠性评分
-- **趋势分析集成** - 多时间框架趋势分析，避免逆势信号
-  - 基于10/20/50周期计算趋势方向和强度
-  - 趋势强度>0.6时强制顺势交易，避免下跌趋势中持续BUY
-- **BUY信号专项优化器** - 基于2025-12-25交易损失分析
-  - **多因子风险检测**：价格位置(>85%)、RSI(>65)、ATR(<0.2%)、趋势强度
-  - **累积风险控制**：3个及以上风险因素强制转HOLD
-  - **信号增强机制**：低位+超卖+强趋势+成交量放大增强BUY信号
-  - **提供商特定优化**：针对qwen、deepseek等不同提供商的历史表现优化
-  - **详细日志追踪**：完整记录优化决策过程，便于分析和调试
+- **多AI提供商支持** - 自建模型（qwen_self_built，qwen4-35b-a3b-fp8）、DeepSeek、Kimi、OpenAI、Qwen、Gemini、MiniMax
+- **自建模型接入** - `qwen_self_built` 渠道走自建 ninfer 推理端点，默认替代 DeepSeek；provider ID 渠道化命名，旧名全链路别名兼容
+- **AI信号融合** - consensus / consensus_boosted / weighted / majority / confidence 五种融合策略，支持按提供商加权
+- **降级信号阻断** - AI 降级 reasoning 信号的 BUY 可被阻断为 HOLD（kill-switch 可关）
+- **R/R 动态门禁** - 风险收益比感知：方向一致高 R/R 时放宽开仓置信度门禁（犹豫带），持仓浮亏时平仓门禁下移加速离场
+- **Prompt 统一治理** - 矛盾口径清理、置信度带/R&R 参数化、LLM 决策理由可观测、prompt 与执行层 R/R 口径对齐
+- **Jev 快车道（TypeSafe System One）** - 快速结构化决策（70-500ms），高置信且无风险旗标时直接采用、跳过 LLM；低置信/反转风险/超时/账户故障自动升级 LLM 路径，熔断器自动开关
 
-### 📊 智能交易策略
-- **三级别投资策略** - 保守型(30%-70%)、中等型(25%-75%)、激进型(15%-85%)
-- **多时间框架分析** - 15分钟、1小时、4小时周期
-- **横盘检测保护** - 多维度识别横盘，自动暂停交易
-- **动态参数调整** - 基于市场条件自动优化策略参数
-- **信号优先级排序** - 多信号冲突时的智能排序
+### 📊 交易信号通道
+- **主通道** - 技术评分 + AI 信号 + 置信度门禁（`MIN_CONFIDENCE_OPEN`）+ R/R 门禁，支持趋势对齐确认（trend_confirmation）
+- **超卖抄底独立通道** - RSI 超卖 + 贴近 24h 低点触发，半仓、限频、动量守卫（1h 崩塌不接飞刀），弥补主流水线折扣叠加导致的底部漏单
+- **高潮做空独立通道** - 24h 高点区 + 超买 + 做空 R/R 门禁独立开空，支持 HTF（4h）逆趋势禁空
+- **趋势跟踪独立通道** - SMA10/20 1h 趋势 + 24h 涨跌幅门槛顺势开仓，止损=摆动点±0.5×ATR，10R 安全止盈，让利润奔跑；高波动（ATR 门槛）蒙特卡洛验证禁开
+- **市场结构判断** - `market_structure.py` 提供结构方向对齐标注，逆势侧 R/R 仅参照
+- **持续下跌检测 / 趋势反转检测** - 专用检测器捕捉下跌延续与反转拐点
 
 ### 🛡️ 完善风控体系
-- **三级风险控制** - 当日亏损、连续亏损、仓位风险
-- **智能止盈止损系统** - 支持普通模式和智能模式
-  - **普通模式**：固定百分比，设置后不变
-  - **智能模式**：动态调整，支持固定和多级两种子模式
-- **追踪止损** - 基于入场价的动态止损，价格反向波动时锁定利润（只升不降逻辑）
-- **多级止盈** - 支持2-3级止盈，不同投资类型差异化配置
-- **暴跌保护** - 多时间框架暴跌检测(1.5%-3.5%阈值)
-- **仓位精确控制** - 基于余额的动态仓位计算，保留5%缓冲
-- **紧急停止** - 一键清仓，取消所有订单
+- **回撤停机总闸** - 权益相对持久化高水位回撤 ≥30% 禁止新开仓；支持手动恢复（`RISK_RESUME`）与条件式自动恢复（回撤回落到线内且停机满稳定期自动清闩，防 V 型反弹抖动）
+- **单笔风险上限** - 止损触发预期亏损 ≤ 账户 10%，超限自动缩仓
+- **决策日志（Decision Journal）** - 记录各层信号 + T+4h/24h 结果，支撑亏损归因与策略回放
+- **执行层置信度门禁** - 开仓 0.65 / 平仓 0.70 双门禁；平仓门禁低于开仓（离场应比开仓容易），亏损态可下移
+- **交易频率控制** - 每日开仓上限、平仓后冷却、同向信号连续周期确认、重启后首周期只同步不交易
+- **追踪止损（让利润奔跑）** - 浮盈 ≥1R 移保本，≥2R 起 3×ATR(1h) 追踪，只收紧不放松；手续费感知（锁定净浮盈 ≥2×往返手续费后才收紧）
+- **止盈 R/R 保护** - 止盈距离/止损距离下限（默认 ≥1.0）防止结构性亏损，ATR 外扩上限防止 TP 被拉过头无法兑现
+- **趋势仓反手保护** - 新仓 N 分钟内反向 AI 信号需高置信 + 1h 技术趋势确认才允许平仓，防止趋势仓被 2-4 分钟内反手打掉
+- **时钟偏移预检** - 启动时对时，偏移 >25s 拒绝启动，避免签名/成交异常
 
-### 💡 高级交易功能
-- **智能订单执行** - 市价/限价单，支持部分成交处理
-- **动态余额使用** - 自动计算最优交易量，使用全部可用余额
-- **做空控制** - 可禁用做空功能，只做多交易
-- **加仓管理** - 支持金字塔式加仓策略
-- **反向开仓** - 信号方向改变时自动反向开仓
+### ⚙️ 订单执行
+- **OKX 原始接口辅助** - 绕开 ccxt unified API 隐式 `load_markets`，raw endpoint 集中执行器 + 线程池
+- **postOnly 限价开仓** - 实盘开仓默认 postOnly，降低 taker 手续费
+- **部分成交处理** - 开仓部分成交数量对齐、成交确认轮询、移动止损重试兜底
+- **平仓安全序列** - 先撤保护单再下市价单、孤儿算法单清理、平仓失败止损重建
+- **盈亏对账** - 成交盈亏对账持久化、账单兜底归因、机会审计（blocked opportunity）与 AI 健康监控
 
-### 📈 实时监控分析
-- **AlphaPulse实时监控** - 全新的独立实时监控系统
-  - **监控为主模式**: buy/sell 信号触发主流程，hold/None 持续监控
-  - **独立运行模式**: 仅运行实时监控，跳过主交易循环
-  - **后备机制**: 监控异常时主流程按周期执行
-  - **60秒间隔**: 持续监控市场，实时捕捉交易机会
-- **仓位实时监控** - 未实现盈亏、爆仓价格监控
-- **订单状态跟踪** - 活动订单实时状态更新
-- **性能指标统计** - 胜率、盈亏比、最大回撤等
-- **日志系统** - 按日期自动切分的智能日志管理
-- **7日价格区间显示** - 在ATR数据下方显示7日价格区间（注：当前版本此功能已添加但日志显示有延迟）
+### 🧠 ML 自适应系统（adaptive 模式）
+- **市场环境感知** - `market_regime.py` 实时检测 8 种市场状态
+- **策略库与选择器** - 多策略库 + 动态策略选择 + 规则引擎
+- **贝叶斯参数优化** - 基于 Optuna 的后台参数优化 + 配置热更新
+- **ML 学习闭环** - 无交易也可学习：信号回测、自适应权重优化、A/B 测试框架、性能追踪、监控面板
+- **机会审计器** - 记录被拦截/错过的机会，驱动参数迭代
 
-### 🧪 技术特性
-- **完整技术指标库** - RSI、MACD、ADX、布林带、ATR等
-- **趋势分析系统** - 多时间框架趋势分析，智能识别市场方向
-  - 基于价格变化率和均线位置的综合评分系统
-  - 支持微涨微跌检测（0-1%价格变化）
-  - 趋势强度量化（0.0-0.9）避免过度放大
-- **币种特异性参数** - BTC、ETH、SHIB等不同阈值设置
-- **精度智能处理** - OKX交易所0.01张精度要求适配
-- **错误恢复机制** - 自动重试、降级策略、异常处理
-- **价格位置因子缩放** - 基于24小时和7日价格区间的智能信号调整
-  - 极低位（<15%）：信号增强30%，风险要求降低20%
-  - 高位（65-75%）：信号减弱15%，风险要求提高20%
-  - 极高位（>85%）：信号减弱50%，风险要求提高100%
-- **低价格位置策略** - 专门捕捉35%以下价格位置的交易机会
-  - 三档分级：极低位、低位、偏低，差异化策略处理
-  - 增强买入信号，提高信心度最高50%，放宽买入条件
-- **API稳定性增强** - 指数退避重试机制，避免信号丢失
-- **动态置信度阈值** - 基于价格位置自动调整AI信号阈值
-- **智能随机偏移** - 防止任务执行时间在过去的时间算法
-- **多时间框架价格分析** - 24小时(70%) + 7日(30%)综合价格位置计算
-- **自适应止损系统** - 基于趋势方向的动态止损百分比调整
-- **动态价格位置阈值** - 基于趋势强度自动调整价格位置阈值
-  - 强势趋势：极高位放宽至98%，高位至85%
-  - 弱趋势：保持严格（极高位90%，高位75%）
-- **突破确认机制** - 价格突破历史高点时的特殊处理
-  - 0.2%突破确认 + 量能/趋势确认 = 降低价格位置权重
-- **分层信号系统** - 4级买入信号（积极/强势/适度/保守）
-  - 不同等级对应不同的价格位置上限和置信度要求
-- **时间衰减因子** - 信号权重随时间指数衰减（4小时半衰期）
-- **自学习参数优化** - 基于历史交易数据自动优化参数
-  - 持续学习，自动调整最优阈值和权重
-  - 生成优化报告，追踪参数表现
+### 📈 可观测性
+- **运行时指标** - `utils/observability.py` 轻量指标（提供商请求成功率、fallback 调用等）
+- **决策可解释** - LLM 决策理由、信号诊断链路（原始置信度 → 各层调整 → 最终置信度）全程日志
+- **日志系统** - 按日轮转（保留 30 天），敏感信息脱敏输出
+- **回放与模拟工具** - 趋势通道回放、波动率蒙特卡洛场景模拟、影子对比报告、决策日志报告
 
 ## 快速开始
+
+### 环境要求
+
+- Python 3.9+
+- OKX 账户 API Key（建议先用模拟盘/测试模式验证）
 
 ### 安装
 
@@ -113,11 +83,8 @@ source venv/bin/activate  # Linux/Mac
 # 安装依赖
 pip install -e .
 
-# 安装AI支持（可选）
-pip install -e ".[ai]"
-
-# 安装Web界面（可选）
-pip install -e ".[web]"
+# 安装开发依赖（测试/格式化/类型检查）
+pip install -e ".[dev]"
 ```
 
 ### 配置
@@ -134,229 +101,216 @@ OKX_SECRET=your_secret
 OKX_PASSWORD=your_password
 ```
 
+3. 按需配置 AI 提供商密钥（`DEEPSEEK_API_KEY` / `KIMI_API_KEY` / `QWEN_SELF_BUILT_API_KEY` 等），详见下方"配置说明"。
+
 ### 使用
 
-#### 命令行方式
+#### 统一入口（推荐）
 
 ```bash
-# 启动测试模式机器人
-alpha-bot run --bot-id my-bot
+# 标准模式（TradingBot v1，生产默认）
+python main.py
+python main.py --mode standard
 
-# 启动真实交易（谨慎使用！）
-alpha-bot run --bot-id live-bot --real-trading
+# 自适应模式（AdaptiveTradingBot v2，含 ML 学习）
+python main.py --mode adaptive
 
-# 使用统一入口显式确认实盘（推荐）
-python main.py --real-trading --mode standard
+# 通过环境变量切换
+BOT_MODE=adaptive python main.py
 
-# 查看帮助
-alpha-bot --help
+# 实盘（谨慎使用！需同时满足实盘三条件）
+TEST_MODE=false
+REAL_TRADING_CONFIRMED=true
+RUNTIME_ENVIRONMENT=prod
+python main.py --mode standard
 ```
 
-#### Python API方式
+#### Docker 部署
 
-```python
-import asyncio
-from alpha_trading_bot import create_bot, start_bot, stop_bot
+```bash
+docker compose up -d
+```
 
-async def main():
-    # 创建机器人
-    bot = await create_bot(
-        bot_id="my-bot",
-        name="My Trading Bot",
-        config={
-            "max_position_size": 0.01,
-            "leverage": 10,
-            "test_mode": True
-        }
-    )
+镜像挂载 `.env`（只读）、`logs/` 与 `data_json/` 目录，日志按日轮转并限制大小。
 
-    # 启动机器人
-    await start_bot("my-bot")
+#### 运维脚本
 
-    # 运行一段时间后停止
-    await asyncio.sleep(3600)  # 运行1小时
-
-    # 停止机器人
-    await stop_bot("my-bot")
-
-if __name__ == "__main__":
-    asyncio.run(main())
+```bash
+scripts/okx_readonly_check.py        # OKX 只读连通性检查
+scripts/okx_sandbox_smoke.py         # OKX 模拟盘冒烟测试
+scripts/analyze_logs.py              # 交易日志分析
+scripts/decision_journal_report.py   # 决策日志报告
+scripts/replay_trend_channel.py      # 趋势通道回放
+scripts/jev_fast_lane_report.py      # Jev 快车道报告
+scripts/shadow_comparison_report.py  # 影子模式对比报告
+scripts/run_volatility_scenario_report.py  # 波动率蒙特卡洛场景模拟
 ```
 
 ## 项目结构
 
 ```
 alpha_trading_bot/
-├── __init__.py                    # 简化API导出
-├── core/                          # 核心基础模块
-│   ├── __init__.py               # 核心模块初始化
-│   ├── base.py                   # 基础数据结构和组件（147行）
-│   ├── bot.py                    # 交易机器人主类（729行，核心机器人逻辑）
-│   ├── exceptions.py             # 自定义异常（34行）
-│   ├── health_check.py           # 健康检查模块（245行）
-│   └── monitor.py                # 系统监控器（311行）
-├── config/                        # 配置管理
-│   ├── __init__.py               # 配置模块初始化（32行）
-│   ├── manager.py                # 配置管理器（285行，配置加载与验证）
-│   └── models.py                 # 配置数据模型（112行，所有配置定义）
-├── exchange/                      # 交易所交互
-│   ├── __init__.py               # 交易所模块初始化
-│   ├── engine.py                 # 交易引擎（503行，核心交易逻辑）
-│   ├── client.py                 # 交易所客户端（621行，OKX API封装）
-│   ├── models.py                 # 订单、仓位等模型（174行，数据模型定义）
-│   ├── trade_executor.py         # 交易执行器（旧版，兼容支持）
-│   └── trading/                  # 交易管理子模块
-│       ├── __init__.py           # 交易子模块初始化
-│       ├── order_manager.py      # 订单管理器（380行，订单全生命周期管理）
-│       ├── position_manager.py   # 仓位管理器（192行，仓位监控与操作）
-│       ├── risk_manager.py       # 风险管理器（444行，三级风控体系）
-│       └── trade_executor.py     # 新版交易执行器（825行，追踪止损实现）
-├── strategies/                    # 交易策略
-│   ├── __init__.py               # 策略模块初始化
-│   ├── manager.py                # 策略管理器（1044行，核心策略逻辑）
-│   ├── consolidation.py          # 横盘检测策略（472行，多维度横盘识别）
-│   └── low_price_strategy.py     # 低价格位置策略（192行，35%以下专项策略）
-├── ai/                            # AI信号生成
-│   ├── __init__.py               # AI模块初始化（39行）
-│   ├── cache/                    # AI缓存模块
-│   │   └── __init__.py           # 缓存模块初始化（0行，占位模块）
-│   ├── providers/                # AI提供商实现
-│   │   ├── __init__.py           # 提供商模块初始化（16行）
-│   │   ├── base.py               # 基础提供商类（76行，提供商基类）
-│   │   ├── deepseek.py           # DeepSeek提供商（105行）
-│   │   ├── kimi.py               # Kimi提供商（105行）
-│   │   ├── openai.py             # OpenAI提供商（105行）
-│   │   └── qwen.py               # Qwen提供商（105行）
-│   ├── client.py                 # AI客户端（611行，AI服务封装+API重试机制）
-│   ├── fusion.py                 # AI融合决策（408行，多AI信号融合）
-│   ├── manager.py                # AI管理器（760行，AI服务管理+价格位置缩放）
-│   ├── model_selector.py         # AI模型选择器（223行，模型选择逻辑）
-│   ├── signals.py                # AI信号生成器（455行，信号转换处理）
-│   ├── price_position_scaler.py  # 价格位置缩放器（价格位置因子调整）
-│   ├── signal_optimizer.py       # 信号优化器（通用信号优化）
-│   ├── buy_signal_optimizer.py   # BUY信号专项优化器（多因子风险检测）
-│   ├── dynamic_cache.py          # 动态缓存管理器（AI缓存优化）
-│   ├── cache_monitor.py          # 缓存性能监控器（命中率统计）
-│   ├── dynamic_signal_tier.py    # 动态分层信号系统（4级买入信号）
-│   ├── self_learning_optimizer.py # 自学习参数优化器（自动优化参数）
-│   └── fusion/                   # AI融合策略模块
-│       ├── __init__.py           # 融合策略初始化
-│       └── strategies.py         # 融合策略实现（共识/加权/多数表决）
-├── utils/                         # 工具模块
-│   ├── __init__.py               # 工具模块初始化（16行）
-│   ├── cache.py                  # 缓存管理（125行，内存缓存实现）
-│   ├── crash_detector.py         # 暴跌检测器（323行，多时间框架检测）
-│   ├── data_validation.py        # 数据验证模块（0行，占位模块）
-│   ├── error_recovery.py         # 错误恢复模块（0行，占位模块）
-│   ├── logging.py                # 日志工具（274行，日志配置与工具）
-│   ├── monitoring.py             # 系统监控模块（0行，占位模块）
-│   ├── smart_logger.py           # 智能日志管理器（146行，按日期切分日志）
-│   ├── system_utils.py           # 系统工具模块（0行，占位模块）
-│   ├── technical.py              # 技术指标库（511行，全套技术指标+趋势分析）
-│   └── time_helper.py            # 时间助手模块（0行，占位模块）
-├── data/                          # 数据管理
-│   ├── __init__.py               # 数据模块初始化（20行）
-│   ├── database.py               # 数据库管理（505行，数据存储与查询）
-│   ├── manager.py                # 数据管理器（452行，数据业务逻辑）
-│   └── models.py                 # 数据模型（248行，数据结构定义）
-├── api/                           # 对外API
-│   ├── __init__.py               # API模块初始化（26行）
-│   ├── bot_api.py                # 机器人管理API（181行，RESTful API）
-│   └── client.py                 # API客户端（121行，API调用封装）
-└── cli/                           # 命令行接口
-    ├── __init__.py               # CLI模块初始化（6行）
-    └── main.py                   # CLI主程序（144行，命令行入口）
+├── __init__.py                    # 包导出（Config/TradingBot/main）
+├── main.py                        # 模块入口
+├── startup.py                     # 启动引导（实盘确认/环境校验）
+├── core/                          # 核心交易模块（~11,700行）
+│   ├── bot.py                     # TradingBot 标准模式主类（15分钟周期+随机偏移）
+│   ├── adaptive_bot.py            # AdaptiveTradingBot 自适应模式主类 v2.0
+│   ├── decision_engine.py         # 决策引擎（R/R 门禁/市场结构/仓位建议）
+│   ├── trading_state_machine.py   # 交易状态机
+│   ├── signal_processor.py        # 信号处理（翻转/置信度调整）
+│   ├── position_manager.py        # 仓位管理
+│   ├── position_recovery.py       # 持仓恢复（重启对账）
+│   ├── position_close_audit.py    # 平仓审计（真实 PnL 归因）
+│   ├── opportunity_audit.py       # 机会审计（拦截/错过机会记录）
+│   ├── stop_loss_manager.py       # 止损管理（棘轮/追踪止损）
+│   ├── adaptive_stop_loss.py      # 自适应止损
+│   ├── take_profit_calculator.py  # 止盈计算（R 倍数/ATR 外扩）
+│   ├── drawdown_guard.py          # 回撤停机总闸（高水位持久化+自动恢复）
+│   ├── decision_journal.py        # 决策日志（T+4h/24h 结果追踪）
+│   ├── trading_scheduler.py       # 交易调度（周期/偏移）
+│   ├── cycle_timing.py            # 周期时序
+│   ├── state_persistence.py       # 状态持久化
+│   ├── param_applier.py           # 参数热应用
+│   ├── strategy_weight_manager.py # 策略权重管理
+│   ├── ml_optimization_task.py    # ML 优化后台任务
+│   └── managers/                  # 管理器子模块
+│       ├── risk_manager.py        # 风险管理
+│       ├── parameter_manager.py   # 参数管理
+│       ├── strategy_manager.py    # 策略管理
+│       ├── market_regime_manager.py # 市场环境管理
+│       └── learning_manager.py    # 学习管理
+├── ai/                            # AI信号模块（~19,300行）
+│   ├── client.py                  # AI 客户端（重试/超时/降级）
+│   ├── providers.py               # AI 提供商注册与配置
+│   ├── integrator.py              # AI 信号集成
+│   ├── prompt_builder.py          # Prompt 构建（置信度带/R&R 参数化）
+│   ├── prompt_optimizer.py        # Prompt 优化
+│   ├── prompt_context.py          # Prompt 上下文
+│   ├── response_parser.py         # AI 响应解析
+│   ├── risk_reward_calculator.py  # R/R 计算（结构方向对齐标注）
+│   ├── signal_optimizer.py        # 信号优化器
+│   ├── high_price_buy_optimizer.py # 高位买入优化器
+│   ├── adaptive_buy_condition.py  # 自适应买入条件
+│   ├── dynamic_sell_condition.py  # 动态卖出条件
+│   ├── btc_price_detector.py      # BTC 价格区间检测
+│   ├── market_structure.py        # 市场结构判断
+│   ├── sustained_decline_detector.py # 持续下跌检测
+│   ├── trend_reversal_detector.py # 趋势反转检测
+│   ├── backtest_validator.py      # 回测验证器
+│   ├── config_manager.py          # AI 配置管理
+│   ├── provider_utils.py          # 提供商工具
+│   ├── fusion/                    # AI 融合策略
+│   │   ├── base.py                # 融合基类
+│   │   ├── consensus.py           # 共识融合
+│   │   ├── consensus_boosted.py   # 增强共识融合（主用）
+│   │   ├── weighted.py            # 加权融合
+│   │   ├── majority.py            # 多数表决
+│   │   └── confidence.py          # 置信度优先
+│   ├── jev/                       # Jev 快车道（TypeSafe System One）
+│   │   ├── fast_lane.py           # 熔断器 + 级联决策
+│   │   ├── typesafe_client.py     # TypeSafe 客户端
+│   │   ├── questions.py           # 结构化问题
+│   │   └── config.py              # 快车道配置
+│   ├── ml/                        # 机器学习模块
+│   │   ├── trend_detector.py      # 趋势检测
+│   │   ├── weight_optimizer.py    # 权重优化
+│   │   ├── adaptive_weight_optimizer.py # 自适应权重优化
+│   │   ├── adaptive_fusion.py     # 自适应融合
+│   │   ├── signal_backtest.py     # 信号回测
+│   │   ├── ml_data_manager.py     # ML 数据管理
+│   │   ├── performance_tracker.py # 性能追踪
+│   │   ├── ab_test_framework.py   # A/B 测试框架
+│   │   ├── monitoring_dashboard.py # 监控面板
+│   │   └── learning_integrator.py # 学习集成
+│   ├── adaptive/                  # 自适应策略模块
+│   │   ├── market_regime.py       # 8 种市场状态检测
+│   │   ├── strategy_library.py    # 策略库
+│   │   ├── strategy_selector.py   # 策略选择器
+│   │   ├── rules_engine.py        # 规则引擎
+│   │   ├── performance_tracker.py # 性能追踪
+│   │   ├── parameter_manager.py   # 参数管理
+│   │   └── risk_manager.py        # 自适应风控
+│   └── optimizer/                 # 参数优化模块
+│       ├── bayesian_optimizer.py  # 贝叶斯优化（Optuna）
+│       ├── backtest_engine.py     # 回测引擎
+│       └── config_updater.py      # 配置热更新
+├── exchange/                      # 交易所交互（~2,400行）
+│   ├── client.py                  # OKX 客户端（ccxt 封装）
+│   ├── okx_raw.py                 # OKX 原始接口辅助（instId 转换等）
+│   ├── raw_executor.py            # raw endpoint 集中执行器
+│   ├── account_service.py         # 账户服务（余额/权益）
+│   ├── instrument_service.py      # 合约信息（ctVal/精度）
+│   ├── market_data.py             # 行情数据（K线/ticker）
+│   ├── order_service.py           # 订单服务
+│   └── models/                    # 数据模型
+│       ├── orders.py              # 订单模型
+│       └── instruments.py         # 合约模型
+├── config/                        # 配置管理（~2,100行）
+│   ├── models.py                  # 配置数据模型
+│   └── thresholds.py              # 参数阈值集中配置（唯一事实来源）
+└── utils/                         # 工具模块
+    ├── technical/                 # 技术指标包
+    │   ├── momentum.py            # 动量指标（RSI/MACD）
+    │   ├── trend.py               # 趋势指标（ADX/SMA/趋势分析）
+    │   └── volatility.py          # 波动率指标（ATR/布林带）
+    ├── observability.py           # 运行时观测指标
+    ├── formatters.py              # 格式化工具
+    └── trend_replay.py            # 趋势回放工具
+```
+
+顶层目录：
+
+```
+├── main.py                        # 统一入口（standard/adaptive 双模式）
+├── scripts/                       # 运维/分析/回放脚本
+├── tests/unit/                    # 单元测试（115 个测试文件）
+├── markdown/                      # 运维文档（安全轮换手册/架构说明等）
+├── openspec/                      # 规格管理（spec-driven 变更）
+├── docs/                          # 设计文档与调优决策记录
+├── examples/                      # 使用示例
+├── docker-compose.yml             # Docker 部署
+└── .env.example                   # 环境变量模板（含详细注释）
 ```
 
 ## 项目规模
 
-- **总代码行数**: 约15,200行Python代码
+- **总代码行数**: 约 36,500 行 Python 代码（110 个模块文件）
 - **核心模块**:
-  - 交易执行: 825行（新版追踪止损实现）
-  - 策略管理: 1,236行（核心策略逻辑 + 低价格位置策略）
-  - AI系统: 2,900+行（多AI集成与融合 + 价格位置缩放 + BUY信号优化器）
-  - 风险管理: 444行（三级风控体系）
-- **模块数量**: 8大模块，67+子模块
-- **功能覆盖**: 从信号生成到交易执行完整链路 + 价格位置智能分析 + 自学习优化
-- **代码质量**: 模块化设计，高内聚低耦合
-- **新增特性**: 7日价格分析、价格位置因子缩放、低价格位置策略、API重试机制、动态分层信号、自学习优化
+  - AI系统: 19,300+行（多提供商 + 融合 + Jev 快车道 + ML + 自适应 + 优化器）
+  - 核心交易: 11,700行（双模式主类 + 决策引擎 + 风控 + 审计 + 持久化）
+  - 交易所层: 2,400行（ccxt + OKX raw 双通道）
+  - 配置: 2,100行（模型 + 阈值集中配置）
+- **测试**: 115 个单元测试文件，约 1,300+ 个测试函数
+- **代码质量**: mypy 严格类型检查 + black 格式化 + flake8；规格驱动开发（openspec）
+- **设计原则**: 阈值单一事实来源、亏损证据驱动调参（每次参数调整均有日志回放/蒙特卡洛验证依据）、每次变更配套回滚开关
 
 ## 配置说明
 
-### 📊 基础交易配置
-- `TEST_MODE`: 测试模式（默认：true）
-- `MAX_POSITION_SIZE`: 最大仓位大小（默认0.01张）
-- `MIN_TRADE_AMOUNT`: 最小交易量（默认0.01张，符合OKX要求）
-- `LEVERAGE`: 杠杆倍数（默认10倍）
-- `CYCLE_MINUTES`: 交易周期（默认15分钟）
-- `RANDOM_OFFSET_ENABLED`: 是否启用随机时间偏移（默认true，用于规避风控检测）
-- `RANDOM_OFFSET_RANGE`: 随机偏移范围（默认180秒=±3分钟）
-- `MARGIN_MODE`: 保证金模式（cross全仓/isolated逐仓）
-- `POSITION_MODE`: 持仓模式（one_way单向/hedge双向）
-- `ALLOW_SHORT_SELLING`: 是否允许做空（默认false，只做多）
-- `REAL_TRADING_CONFIRMED`: 实盘确认开关（默认false，实盘必须为true）
-- `RUNTIME_ENVIRONMENT`: 运行环境（dev/test/staging/prod，实盘仅允许 prod/production）
+完整配置项及注释见 [.env.example](.env.example)。以下按类别摘要。
 
-### 🎯 策略配置
-- `INVESTMENT_TYPE`: 投资策略（conservative稳健型/moderate中等型/aggressive激进型）
-- `PROFIT_LOCK_ENABLED`: 利润锁定功能（默认开启）
-- `SELL_SIGNAL_ENABLED`: 卖出信号开关（默认开启）
-- `BUY_SIGNAL_ENABLED`: 买入信号开关（默认开启）
-- `CONSOLIDATION_PROTECTION_ENABLED`: 横盘保护（默认开启）
-- `SMART_TP_SL_ENABLED`: 智能止盈止损（默认开启）
-- `LIMIT_ORDER_ENABLED`: 限价单功能（默认开启）
-- `PRICE_CRASH_PROTECTION_ENABLED`: 暴跌保护（默认开启）
-- ~~`TAKE_PROFIT_PERCENT`: 止盈百分比（默认6%）~~ *(已废弃，使用新的止盈止损配置)*
-- ~~`STOP_LOSS_PERCENT`: 止损百分比（默认2%）~~ *(已废弃，使用新的止盈止损配置)*
+### 🔑 交易所配置
+- `OKX_API_KEY` / `OKX_SECRET` / `OKX_PASSWORD`: OKX API 凭证
+- `OKX_SYMBOL`: 交易对符号（默认 `BTC/USDT:USDT`）
+- `OKX_LEVERAGE`: 杠杆倍数（默认 10）
 
-### 🛡️ 风险控制配置
-- `MAX_DAILY_LOSS`: 最大日亏损（默认100 USDT）
-- `MAX_POSITION_RISK`: 最大仓位风险比例（默认5%）
-- **止盈止损配置**:
-  - `TAKE_PROFIT_ENABLED`: 止盈总开关（默认开启）
-  - `STOP_LOSS_ENABLED`: 止损总开关（默认开启）
-  - `TAKE_PROFIT_MODE`: 止盈模式（normal普通/smart智能）
-  - `STOP_LOSS_MODE`: 止损模式（normal普通/smart智能）
-- **普通模式配置**（固定百分比，设置后不变）:
-  - `{INVESTMENT_TYPE}_NORMAL_TP_PERCENT`: 止盈百分比（如CONSERVATIVE_NORMAL_TP_PERCENT=6）
-  - `{INVESTMENT_TYPE}_NORMAL_SL_PERCENT`: 止损百分比（如CONSERVATIVE_NORMAL_SL_PERCENT=2）
-- **智能模式-固定模式配置**（动态调整）:
-  - `{INVESTMENT_TYPE}_SMART_FIXED_TP_PERCENT`: 智能固定止盈百分比
-  - `{INVESTMENT_TYPE}_SMART_FIXED_SL_PERCENT`: 智能固定止损百分比
-- **智能模式-多级模式配置**（多个止盈订单，动态调整）:
-  - `{INVESTMENT_TYPE}_SMART_MULTI_TP_LEVELS`: 多级止盈级别（如2,5,8）
-  - `{INVESTMENT_TYPE}_SMART_MULTI_TP_RATIOS`: 各级平仓比例（如0.6,0.3,0.1）
-- `TRAILING_STOP_ENABLED`: 追踪止损开关（默认开启）
-- `TRAILING_DISTANCE`: 追踪距离（默认1.5%）
-- `TRAILING_STOP_LOSS_ENABLED`: 追踪止损功能（默认开启）
-- `TRAILING_STOP_LOSS_MODE`: 追踪模式（entry_based基于入场价）
-- `MAX_CONSECUTIVE_LOSSES`: 最大连续亏损次数（默认3次）
+### ⏱️ 交易周期配置
+- `CYCLE_MINUTES`: 交易周期（默认 15 分钟）
+- `RANDOM_OFFSET_RANGE`: 随机时间偏移范围（默认 180 秒 = ±3 分钟，模拟人为交易行为）
+- `ORDER_CONFIRM_TIMEOUT_SECONDS`: 市价单成交确认超时（默认 5 秒）
+- `ORDER_CONFIRM_POLL_INTERVAL_SECONDS`: 成交状态轮询间隔（默认 0.25 秒）
 
-### 🤖 AI配置
-- `AI_MODE`: AI决策模式（single单AI/fusion融合）
-- `AI_DEFAULT_PROVIDER`: 默认AI提供商（kimi/deepseek/qwen/openai/gemini/minimax）
-- `AI_MIN_CONFIDENCE`: 最小置信度阈值（默认30%）
-- `AI_FUSION_PROVIDERS`: AI融合提供商列表（支持 deepseek/kimi/openai/qwen/gemini/minimax）
-- `AI_FUSION_WEIGHTS`: AI融合权重（建议按 provider 列表配置并保证归一化，如 `deepseek:0.4,kimi:0.3,gemini:0.3`）
-- `AI_FUSION_STRATEGY`: AI融合策略（consensus/weighted/majority/confidence）
-- `AI_FUSION_THRESHOLD`: AI融合阈值（默认60%）
-- `AI_CACHE_DURATION`: AI信号缓存时间（默认900秒）
-- `AI_TIMEOUT`: AI请求超时时间（默认30秒）
-- `AI_MAX_RETRIES`: AI最大重试次数（默认2次）
-- `USE_MULTI_AI_FUSION`: 是否使用多AI融合（默认开启）
-- `FALLBACK_ENABLED`: 回退机制开关（默认开启）
-- `ENABLE_SIGNAL_OPTIMIZATION`: 信号优化开关（默认开启）
-- `ENABLE_BUY_OPTIMIZER`: BUY信号优化器开关（默认开启）
-- `BUY_MAX_PRICE_POSITION`: BUY信号最大价格位置（默认85%）
-- `BUY_COOLDOWN_MINUTES`: BUY信号冷却时间（默认30分钟）
-- `ENABLE_DYNAMIC_MODEL_SELECTION`: 动态模型选择开关（默认开启）
-- `ENABLE_DYNAMIC_CACHE`: 动态缓存开关（默认开启）
-- `PRICE_POSITION_SCALING_ENABLED`: 价格位置因子缩放开关（默认开启）
-- `LOW_PRICE_STRATEGY_ENABLED`: 低价格位置策略开关（默认开启）
-- `LOW_PRICE_THRESHOLD`: 低价格位置阈值（默认35%）
-- `EXTREME_LOW_THRESHOLD`: 极低位阈值（默认15%）
-- `BUY_MAX_RSI`: BUY信号最大RSI值（默认65）
-- `BUY_MIN_ATR`: BUY信号最小ATR百分比（默认0.15%）
+### 🤖 AI 配置
+- `AI_MODE`: AI 决策模式（single 单AI / fusion 多AI融合；2026-11 起建议 fusion，单 AI 保守易漏底）
+- `AI_DEFAULT_PROVIDER`: 默认提供商（qwen_self_built / deepseek / kimi / openai / qwen / gemini / minimax）
+- `AI_FUSION_PROVIDERS`: 参与融合的提供商列表（逗号分隔）
+- `AI_FUSION_STRATEGY`: 融合策略（consensus / consensus_boosted / weighted / majority / confidence）
+- `AI_FUSION_WEIGHTS`: 各提供商权重（格式 `provider:weight,...`，未列出默认 1.0）
+- `AI_FUSION_THRESHOLD`: 融合阈值（0.0-1.0，默认 0.6）
+- `AI_BLOCK_DEGRADED_BUY`: 降级 reasoning 信号 BUY 阻断为 HOLD（默认 true，kill-switch）
+- 提供商密钥: `DEEPSEEK_API_KEY` / `KIMI_API_KEY` / `OPENAI_API_KEY` / `QWEN_API_KEY` / `GEMINI_API_KEY`（或 `GOOGLE_API_KEY`，优先级更高）/ `MINIMAX_API_KEY` / `QWEN_SELF_BUILT_API_KEY`（自建 ninfer 端点，旧名 `QWEN38_API_KEY` 兼容）
+- `AI_MAX_TOKENS_QWEN_SELF_BUILT`: 自建推理模型 max_tokens（默认 8000）
+- `AI_TIMEOUT_QWEN_SELF_BUILT_SECONDS`: 自建模型单次请求超时（默认 45 秒）
 
 #### Jev 快车道（TypeSafe System One）
 
@@ -379,61 +333,91 @@ Jev 初读注入 LLM prompt 作为上下文）。熔断器在账户欠费/封停
 建议上线节奏：`off`（默认）→ `shadow`（观察 Jev 与 LLM 一致率与延迟，
 决策仍走 LLM）→ `on`（真快车道）。随时 `AI_FAST_LANE=off` 一键回退。
 
-### Gemini 配置示例
+#### Prompt 置信度门禁
+- `PROMPT_HOLD_CONF_MIN` / `PROMPT_HOLD_CONF_MAX`: HOLD 置信度区间（默认 25-65）
+- `PROMPT_HOLD_CONF_EXCEPTION_MAX`: 例外情形 HOLD 上限（默认 70）
+- `PROMPT_DIR_CONF_MIN` / `PROMPT_DIR_CONF_MAX`: BUY/SHORT 置信度区间（默认 50-90）
+- `PROMPT_RR_GATE_MIN`: prompt R/R 引导门禁（默认 1.5；执行层硬门槛 `LONG_MIN_RR=1.0`）
 
-```bash
-# 单AI使用 Gemini
-AI_MODE=single
-AI_DEFAULT_PROVIDER=gemini
-GEMINI_API_KEY=your_gemini_api_key
+### 🎯 止盈止损配置
+- `STOP_LOSS_PERCENT`: 亏损时止损比例（默认 0.5%）
+- `STOP_LOSS_PROFIT_PERCENT`: 盈利时止损比例（默认 0.2%）
+- `TAKE_PROFIT_PERCENT`: 止盈比例（默认 6%）
+- `TAKE_PROFIT_RR_MULTIPLE`: 止盈单 R 倍数（默认 2.0，0=不挂止盈单）
+- `TAKE_PROFIT_MIN_RR_RATIO`: 止盈/止损距离下限（默认 1.0，防结构性亏损）
+- `TAKE_PROFIT_MAX_ATR_MULTIPLIER`: 止盈 ATR 外扩上限（默认 4.0，防 TP 拉过头）
+- `TAKE_PROFIT_MIN_NOTIONAL`: 挂止盈单最小名义金额
+- `MIN_PROFIT_TO_TIGHTEN_STOP_PERCENT`: 浮盈达此比例后收紧止损
+- `MIN_NET_PROFIT_TO_CLOSE_PERCENT`: 追踪止损最小净浮盈门槛（0=不启用）
+- `STOP_LOSS_TOLERANCE_PERCENT`: 止损价容错比例
+- `TAKER_FEE_RATE`: 单边 taker 手续费率（默认 0.0005，追踪止损手续费感知）
+- `ALLOW_SHORT_SELLING`: 是否允许做空（默认 true）
+- `SHORT_ENTRY_MAX_DAILY_CHANGE`: 逆势做空门禁（24h 涨幅超此值禁新开空，0=关闭）
 
-# 多AI融合包含 Gemini
-AI_MODE=fusion
-AI_FUSION_PROVIDERS=deepseek,kimi,gemini
-AI_FUSION_WEIGHTS=deepseek:0.4,kimi:0.3,gemini:0.3
-AI_FUSION_STRATEGY=weighted
-```
+### 🛡️ 风控与决策配置
+- `DECISION_JOURNAL`: 决策日志开关（默认开启）
+- `RISK_DRAWDOWN_HALT`: 回撤停机阈值（默认 0.30 = 30%）
+- `DRAWDOWN_AUTO_RESUME`: 回撤总闸条件式自动恢复（默认开启）
+- `DRAWDOWN_AUTO_RESUME_MAX_DD`: 自动解锁回撤回落线（默认 0.10）
+- `DRAWDOWN_AUTO_RESUME_MIN_HOURS`: 停机稳定期（默认 72 小时）
+- `RISK_RESUME`: 手动恢复停机（true + 重启清除停机状态；停机期间必须保持 false）
+- `RISK_PER_TRADE_MAX`: 单笔风险上限（默认 0.10 = 账户 10%）
+- `MIN_CONFIDENCE_OPEN` / `MIN_CONFIDENCE_CLOSE`: 开仓/平仓执行层置信度门禁（默认 0.65 / 0.70）
+- `SIGNAL_CONFIRM_CYCLES`: 同向信号连续周期确认数（1=关闭；2=连续 2 周期同向才执行）
+- `STARTUP_SYNC_ONLY`: 重启后首个周期只同步不交易（默认 true）
+- `DAILY_OPEN_LIMIT`: 每日最多新开仓笔数（默认 6，0=关闭）
+- `POST_CLOSE_COOLDOWN_MINUTES`: 平仓后冷却分钟数（默认 15）
+- `TREND_CLOSE_PROTECTION_MINUTES`: 趋势仓反手保护窗口（默认 60 分钟）
+- `TREND_CLOSE_MIN_CONFIDENCE`: 趋势仓反手平仓最低置信度（默认 0.75）
+- `GATE_RELIEF_RR_MIN` / `GATE_RELIEF_AMOUNT` / `GATE_RELIEF_FLOOR`: R/R 感知开仓门禁放宽（高 R/R 时 0.65→0.55，下限 0.50）
+- `CLOSE_RELIEF_AMOUNT` / `CLOSE_RELIEF_FLOOR`: 持仓浮亏时平仓门禁下移（0.60→0.50，下限 0.40）
 
-> 说明：系统同时支持 `GEMINI_API_KEY` 与 `GOOGLE_API_KEY`，若二者同时存在，优先使用 `GOOGLE_API_KEY`。
+### 📉 超卖抄底通道
+- `OVERSOLD_BUY_ENABLED`: 通道开关（默认开启）
+- `OVERSOLD_BUY_RSI_MAX`: 触发 RSI 上限（默认 25）
+- `OVERSOLD_BUY_NEAR_LOW_PCT`: 贴近 24h 低点判定（默认 0.02）
+- `OVERSOLD_BUY_MIN_1H_CHANGE`: 1h 动量守卫（≤此值跳过，不接飞刀）
+- `OVERSOLD_BUY_POSITION_FACTOR`: 抄底仓位系数（默认 0.5 半仓）
+- `OVERSOLD_BUY_DAILY_LIMIT`: 每日最多触发次数（默认 2）
 
-### Gemini 灰度发布与回滚（shadow/小流量/全量）
+### 🐻 高潮做空通道
+- `CLIMAX_SHORT_ENABLED`: 通道开关（默认开启）
+- `CLIMAX_SHORT_RR_MIN`: 做空 R/R 下限（默认 2.5）
+- `CLIMAX_SHORT_RSI_MIN`: 1h RSI 超买门槛（默认 65）
+- `CLIMAX_SHORT_NEAR_HIGH_PCT`: 高潮区判定（默认 0.02）
+- `CLIMAX_SHORT_REQUIRE_HTF`: 4h 上涨禁止开空（默认 true，数据不足 fail-open）
+- `CLIMAX_SHORT_POSITION_FACTOR` / `CLIMAX_SHORT_DAILY_LIMIT` / `CLIMAX_SHORT_MIN_STOP_PCT`: 仓位/限频/最小止损
 
-#### 分阶段发布策略
+### 📈 趋势跟踪通道
+- `TREND_FOLLOW_ENABLED`: 主开关（false 一键回滚）
+- `TREND_FOLLOW_CHANGE_PCT`: 24h 涨跌幅门槛（默认 2.0%）
+- `TREND_FOLLOW_SHORT_RSI_FLOOR` / `TREND_FOLLOW_LONG_RSI_CEIL`: RSI 禁追区间（默认 30 / 70）
+- `TREND_FOLLOW_EXTREME_DISTANCE_PCT`: 区间端点禁追（默认 0.5%，突破极值放行）
+- `TREND_FOLLOW_REQUIRE_HTF_ALIGNMENT`: 4h HTF 对齐要求（默认 true，数据不足 fail-open）
+- `TREND_FOLLOW_STOP_ATR_BUFFER` / `TREND_FOLLOW_MAX_STOP_PCT`: 止损 = 摆动点 ±0.5×ATR，上限 2.5%
+- `TREND_FOLLOW_MAX_ATR_PERCENT`: 高波动禁开（ATR(1h)% > 0.55% 跳过，蒙特卡洛验证依据）
+- `TREND_FOLLOW_SAFETY_TP_R`: 10R 安全止盈（正常由追踪止损离场）
+- `TREND_FOLLOW_DAILY_LIMIT` / `TREND_FOLLOW_POSITION_FACTOR`: 每方向每日 2 次 / 半仓
 
-1. **Shadow 阶段（仅观测）**
-   - `AI_MODE=fusion`
-   - `AI_FUSION_PROVIDERS=deepseek,kimi,gemini`
-   - `AI_FUSION_WEIGHTS=deepseek:0.45,kimi:0.45,gemini:0.10`
-   - 观测项：Gemini 成功率、429/5xx 比例、fallback 触发率。
+### 🎯 追踪止盈（让利润奔跑）
+- `TRAILING_STOP_ENABLED`: 主开关（false 一键回滚）
+- `TRAILING_BREAKEVEN_AT_R`: 浮盈 1R 移保本（默认 1.0）
+- `TRAILING_ACTIVATE_AT_R`: 浮盈 2R 启动 ATR 追踪（默认 2.0）
+- `TRAILING_ATR_MULT`: 追踪距离 3.0×ATR(1h)（默认 3.0）
 
-2. **小流量阶段（10%~30%）**
-   - 按 0.10 → 0.20 → 0.30 逐步提高 Gemini 权重，每个阶段至少观测 24h。
-   - 推荐门槛：请求成功率 >= 99%，429/5xx <= 1%。
+### ⚙️ 执行配置
+- `USE_POST_ONLY_ENTRY`: 实盘开仓 postOnly 限价单（默认 true）
+- `ENTRY_SPREAD_PCT`: 开仓限价点差容忍（默认 0.1%）
 
-3. **全量阶段（目标权重）**
-   - 达到目标权重后连续观察 72h，保留配置级快速回滚路径。
+### 🖥️ 运行模式配置
+- `TEST_MODE`: 测试模式（true=真实行情+策略逻辑但不真实下单）
+- `REAL_TRADING_CONFIRMED`: 实盘二次确认（实盘时必须 true）
+- `RUNTIME_ENVIRONMENT`: 运行环境（dev/test/staging/prod，实盘仅允许 prod/production）
+- `BOT_MODE`: 运行模式（standard=标准模式 / adaptive=ML 自适应模式）
+- `TRADING_STATE_DIR`: 交易状态目录（可选，默认自动隔离）
 
-#### 配置级回滚演练
-
-- 回滚开关：`AI_DEFAULT_PROVIDER`、`AI_FUSION_PROVIDERS`、`AI_MODE`
-
-```bash
-# 紧急回滚到单AI稳定路径
-AI_MODE=single
-AI_DEFAULT_PROVIDER=deepseek
-
-# 融合模式回滚（移除 Gemini）
-AI_MODE=fusion
-AI_FUSION_PROVIDERS=deepseek,kimi
-AI_FUSION_WEIGHTS=deepseek:0.5,kimi:0.5
-```
-
-#### 上线检查清单（验收报告）
-
-- 功能：single/fusion 均可识别 `gemini`，策略切换无签名兼容错误
-- 性能：Gemini 超时/重试行为符合预期，交易周期无明显恶化
-- 稳定性：fallback 可用，主链路失败时可降级到稳定 provider 或 HOLD
-- 安全：密钥扫描门禁启用，SBOM 与签名验证步骤执行，可追溯回滚
+### 📝 系统配置
+- `LOG_LEVEL`: 日志级别（DEBUG/INFO/WARNING/ERROR，默认 INFO）
 
 ### 密钥轮换与泄漏处置
 
@@ -443,171 +427,24 @@ AI_FUSION_WEIGHTS=deepseek:0.5,kimi:0.5
   - 必要时通过 `AI_MODE` / `AI_DEFAULT_PROVIDER` / `AI_FUSION_PROVIDERS` 快速回滚
   - 轮换记录必须包含时间线与影响范围
 
-### 🌐 网络配置
-- `PROXY_ENABLED`: 代理开关（默认关闭）
-- `HTTP_PROXY`: HTTP代理地址
-- `HTTPS_PROXY`: HTTPS代理地址
-- `TIMEOUT`: 网络超时时间（默认30秒）
-- `MAX_RETRIES`: 最大重试次数（默认3次）
-- `RETRY_DELAY`: 重试延迟（默认1秒）
-
-### 💰 止盈止损配置示例
-
-#### 基础配置
-```bash
-# 启用止盈止损
-TAKE_PROFIT_ENABLED=true
-STOP_LOSS_ENABLED=true
-
-# 选择模式（normal普通/smart智能）
-TAKE_PROFIT_MODE=smart
-STOP_LOSS_MODE=smart
-```
-
-#### 普通模式（固定值）
-```bash
-# 保守型配置（适合风险厌恶者）
-CONSERVATIVE_NORMAL_TP_PERCENT=6    # 6%止盈
-CONSERVATIVE_NORMAL_SL_PERCENT=2    # 2%止损
-# 支持小数，如1.5%止损：CONSERVATIVE_NORMAL_SL_PERCENT=1.5
-
-# 中等型配置（平衡型投资者）
-MODERATE_NORMAL_TP_PERCENT=8        # 8%止盈
-MODERATE_NORMAL_SL_PERCENT=3        # 3%止损
-# 支持小数，如2.75%止损：MODERATE_NORMAL_SL_PERCENT=2.75
-
-# 激进型配置（风险偏好者）
-AGGRESSIVE_NORMAL_TP_PERCENT=12     # 12%止盈
-AGGRESSIVE_NORMAL_SL_PERCENT=5      # 5%止损
-# 支持小数，如4.5%止损：AGGRESSIVE_NORMAL_SL_PERCENT=4.5
-```
-
-#### 智能模式-固定模式（动态调整）
-```bash
-# 智能固定模式配置
-CONSERVATIVE_SMART_FIXED_TP_PERCENT=6   # 6%止盈，动态调整
-CONSERVATIVE_SMART_FIXED_SL_PERCENT=2   # 2%止损，追踪止损
-```
-
-#### 智能模式-多级模式（分批止盈）
-```bash
-# 多级止盈配置（保守型：快速锁定利润）
-CONSERVATIVE_SMART_MULTI_TP_LEVELS=2,5,8        # 2%、5%、8%三级别
-CONSERVATIVE_SMART_MULTI_TP_RATIOS=0.6,0.3,0.1  # 60%、30%、10%分批平仓
-# 支持小数级别，如1.5%、3.75%、7.25%：CONSERVATIVE_SMART_MULTI_TP_LEVELS=1.5,3.75,7.25
-
-# 多级止盈配置（激进型：追求更高收益）
-AGGRESSIVE_SMART_MULTI_TP_LEVELS=5,10,15        # 5%、10%、15%三级别
-AGGRESSIVE_SMART_MULTI_TP_RATIOS=0.2,0.3,0.5    # 20%、30%、50%分批平仓
-# 支持小数级别，如4.5%、9.25%、14.75%：AGGRESSIVE_SMART_MULTI_TP_LEVELS=4.5,9.25,14.75
-```
-
-#### 投资类型选择
-```bash
-# 设置投资类型（自动选择对应配置）
-INVESTMENT_TYPE=conservative    # 稳健型
-# INVESTMENT_TYPE=moderate      # 中等型
-# INVESTMENT_TYPE=aggressive    # 激进型
-```
-
-### 🔧 系统配置
-- `MAX_HISTORY_LENGTH`: 最大历史记录长度（默认100条）
-- `LOG_LEVEL`: 日志级别（INFO/DEBUG/WARNING/ERROR）
-- `MONITORING_ENABLED`: 监控功能开关（默认开启）
-- `WEB_INTERFACE_ENABLED`: Web界面开关（默认关闭）
-- `WEB_PORT`: Web服务端口（默认8501）
-- `ALPHA_PULSE_ONLY_MODE`: AlphaPulse独立运行模式（默认false）
-- `ALPHA_PULSE_PRIMARY_MODE`: AlphaPulse监控为主模式（默认true）
-
-### 🎯 AlphaPulse实时监控配置
-AlphaPulse是全新的实时监控系统，支持"监控为主"和"独立运行"两种模式。
-
-#### 基础配置
-```bash
-# 启用AlphaPulse
-ALPHA_PULSE_ENABLED=true
-
-# 监控为主模式（默认true）
-# true: buy/sell信号触发主流程，hold/None持续监控
-# false: 主流程按15分钟周期运行
-ALPHA_PULSE_PRIMARY_MODE=true
-
-# 独立运行模式（默认false）
-# true: 仅运行实时监控，不执行主交易循环
-ALPHA_PULSE_ONLY_MODE=false
-```
-
-#### 监控为主模式流程
-```
-启动 --> AlphaPulse持续监控（60秒间隔）
-       ↓
-       ├─ buy/sell → 触发主流程（AI分析 → 交易执行）
-       ├─ hold/None → 继续监控，不触发主流程
-       └─ 监控异常 → 主流程后备启动（按15分钟周期）
-```
-
-#### 监控币种配置
-```bash
-# 建议只监控BTC，稳定运行后再添加其他币种
-ALPHA_PULSE_SYMBOLS=BTC/USDT:USDT
-
-# 多币种配置（增加系统负载）
-# ALPHA_PULSE_SYMBOLS=BTC/USDT:USDT,ETH/USDT:USDT
-```
-
-#### 信号阈值配置
-```bash
-# BUY/SELL信号触发阈值（0.0-1.0）
-ALPHA_PULSE_BUY_THRESHOLD=0.65
-ALPHA_PULSE_SELL_THRESHOLD=0.65
-
-# AI最小置信度
-ALPHA_PULSE_MIN_CONFIDENCE=0.70
-
-# 同交易对冷却时间（分钟）
-ALPHA_PULSE_COOLDOWN_MINUTES=15
-```
-
-#### 后备模式配置
-```bash
-# 启用后备定时任务
-FALLBACK_CRON_ENABLED=true
-
-# 监控间隔（秒）
-ALPHA_PULSE_INTERVAL=60
-```
-
-#### 配置组合示例
-```bash
-# 场景1：监控为主（推荐）
-ALPHA_PULSE_ENABLED=true
-ALPHA_PULSE_PRIMARY_MODE=true
-ALPHA_PULSE_ONLY_MODE=false
-ALPHA_PULSE_SYMBOLS=BTC/USDT:USDT
-
-# 场景2：仅监控，不交易
-ALPHA_PULSE_ENABLED=true
-ALPHA_PULSE_PRIMARY_MODE=true
-ALPHA_PULSE_ONLY_MODE=true
-ALPHA_PULSE_SYMBOLS=BTC/USDT:USDT
-
-# 场景3：传统模式（主流程为主）
-ALPHA_PULSE_ENABLED=true
-ALPHA_PULSE_PRIMARY_MODE=false
-ALPHA_PULSE_ONLY_MODE=false
-```
-
 ## 开发
 
 ### 运行测试
 ```bash
 pip install -e ".[dev]"
 pytest
+
+# 运行单个测试文件
+pytest tests/unit/test_20261221_trend_flip_guard.py
+
+# 带覆盖率
+pytest --cov=alpha_trading_bot --cov-report=term-missing
 ```
 
 ### 代码格式化
 ```bash
 black alpha_trading_bot/
+isort alpha_trading_bot/ --profile black
 ```
 
 ### 类型检查
@@ -615,13 +452,17 @@ black alpha_trading_bot/
 mypy alpha_trading_bot/
 ```
 
+### 规格驱动开发
+项目使用 `openspec/` 管理变更规格（`openspec/specs/` 为当前规格，`openspec/changes/archive/` 为历史变更），重大功能与修复均先有设计文档（`docs/`）再实施。
+
 ## 注意事项
 
 ⚠️ **风险提示**：
 - 加密货币交易存在高风险，可能导致资金损失
-- 首次使用请务必在测试模式下运行
+- 首次使用请务必在测试模式下运行（`TEST_MODE=true`），并配合 `scripts/okx_sandbox_smoke.py` 做模拟盘验证
 - 建议先进行充分的回测和模拟交易
-- 合理设置风险控制参数
+- 合理设置风险控制参数（回撤总闸、单笔风险上限、置信度门禁）
+- 每个独立通道（抄底/做空/趋势）都有独立开关和限频，建议逐个灰度开启
 - 不要投入超过承受能力的资金
 
 ## 贡献
@@ -634,198 +475,39 @@ MIT License - 详见 [LICENSE](LICENSE) 文件
 
 ## 更新日志
 
-### v3.31.0 (最新版本)
-- 🔧 **AlphaPulse 实时监控模块** - 全新的独立实时监控系统
-  - **监控为主模式** (`ALPHA_PULSE_PRIMARY_MODE=true`): buy/sell 信号触发主流程
-    - 启动 → 监控 → buy/sell → 主流程 AI 接入
-    - 启动 → 监控 → hold/None → 持续监控
-    - 监控异常 → 主流程后备启动
-  - **独立运行模式** (`ALPHA_PULSE_ONLY_MODE=true`): 仅运行实时监控，跳过主交易循环
-  - **后备模式**: 监控异常时主流程按周期执行（15分钟）
-  - **技术指标计算**: ATR、RSI、MACD、ADX、布林带实时分析
-  - **信号验证**: 多维度验证买入/卖出条件
-  - **AI集成**: 可选 AI 验证信号置信度
-  - **回调机制**: 信号回调触发主流程执行
+### v3.120.x（当前系列，2026-02 ~ 2026-12）
+- 🤖 **自建模型接入与渠道化** - 接入自建 Qwen（qwen38 → `qwen_self_built`，模型升级 qwen4-35b-a3b-fp8），默认替代 DeepSeek；provider ID 渠道化命名，旧名全链路别名兼容；API 重试策略修复（超时/503 不再"尝试1次"放弃）
+- ⚡ **Jev 快车道接入**（v3.120.283）- TypeSafe System One 快速决策 + LLM 兜底，三档灰度（off/shadow/on），熔断器自动开关
+- 🛡️ **风控升级**（v3.120.284）- 决策日志 + 30% 回撤停机总闸（高水位持久化）+ 单笔风险反查，支持双向交易
+- 📉🐻📈 **独立交易通道**（v3.120.293/295/297）- 超卖抄底通道（修复折扣堆叠导致的底部漏单）、高潮做空通道（R/R 门禁 + HTF 双口径）、趋势跟踪通道（顺势入场 + 追踪止盈：1R 保本 / 2R 起 3×ATR 只收紧），均有回放验证与一键回滚开关
+- 🎯 **R/R 动态门禁**（v3.120.294/296）- 彻底移除 INVESTMENT_TYPE 投资类型机制，改为固定 R/R 门禁 + R/R 感知犹豫带放宽 + 亏损态平仓门禁下移
+- 🔧 **执行安全系列修复**（v3.120.298~315）- 开仓部分成交数量对齐、平仓先撤保护单、孤儿算法单清理、止损棘轮防重锚、成交盈亏对账与回撤误判兜底、50015 归因（账单兜底）、启动对时预检（时钟偏移 >25s 拒启）
+- 🧪 **高波动禁开门禁**（v3.120.305）- 蒙特卡洛模拟驱动：ATR > 0.55% 跳过趋势通道（高波动场景扫损率 72%/65%）
+- 📝 **Prompt 统一治理与可观测**（v3.120.308/317/318/319）- 矛盾口径清理、置信度带/R&R 参数化、LLM 决策理由日志、R/R 结构方向对齐标注、无趋势环境翻转门槛
+- 🔄 **回撤总闸条件式自动恢复**（v3.120.316）- 回撤回落 ≤10% 且停机 ≥72h 自动清闩；技术翻转置信度封顶 0.60→0.65 解除门禁死锁（无人值守）
+- 📊 **交易频率调优**（v3.120.300/301/303）- 日志归因驱动：每日开仓上限放开、犹豫带放宽、超卖抄底放宽、B1 阈值实盘校准
 
-- ⚡ **超时问题修复** - 解决 30 秒超时错误
-  - `data_manager.py` 无锁设计：移除热路径锁（`get_ohlcv`、`update_ohlcv`、`get_current_price`）
-  - `market_monitor.py` 超时保护：所有操作使用 `asyncio.wait_for()`
-    - `get_ohlcv`: 5秒
-    - `fetch_ohlcv`: 25秒
-    - `update_ohlcv`: 2秒/根
-    - `_calculate_indicators`: 20秒
-    - `_check_signals`: 10秒
-  - **技术指标调用修复**: 正确处理返回值（列表而非字典）
+### v3.110.x（2026-02，自适应系统 v2.0）
+- 🧠 **AI驱动自适应交易系统 v2.0** - 市场环境感知（8 种状态）、策略库 + 动态选择、硬止损 + 熔断保护、自适应参数调整、贝叶斯优化、配置热更新
+- 📊 **ML 自动学习闭环** - 无交易也可学习：信号回测、自适应权重优化、A/B 测试框架、性能追踪、监控面板
+- 🔧 **Kimi API 稳定性增强** - 指数退避重试机制（MAX_RETRIES=3）
+- 📈 **融合策略优化** - consensus_boosted 阈值/计算多轮调优，提升 BUY 信号触发率；AdaptiveBuyCondition / 高位买入优化器 / BTC 价格检测模块集成
 
-- 📊 **架构优化** - 双模式监控架构
-  - **实时监控**: 60秒间隔持续监控（主模式）
-  - **后备模式**: 15分钟周期备用（异常时触发）
-  - **信号过滤**: 只有 buy/sell 信号触发主流程
-  - **无锁性能**: Python GIL 保证原子性，无需显式锁
+### v3.100.x（2026-02，精简重构）
+- 🏗️ **重构为精简版交易机器人** - 98% 代码精简（~15,200 行 → 核心精简），移除 AlphaPulse 等复杂模块，保留核心交易链路；移除 strategies/、data/、api/、cli/、alphapulse/ 等历史模块
+- 📝 **Prompt 体系重构** - 动态置信度计算规则、单行输出约束、内心推理不外泄
+- 🐛 **融合系统修复** - FusionResult 返回类型、consensus_boosted 归一化、日志信号值/阈值展示
+- 📁 **日志文件输出** - logs/ 目录 + 按日轮转
 
-- 🧪 **测试覆盖** - 新增 AlphaPulse 单元测试
-  - `TestTimeoutProtection`: 无锁性能测试、并发读写测试
-  - `TestMarketMonitorTimeout`: 超时保护测试
-  - `TestIndicatorReturnValue`: 技术指标返回值验证
+### v3.41.x ~ v3.42.x（历史，2026-01，AlphaPulse 时代）
+- 📡 AlphaPulse 实时监控模块（监控为主/独立运行双模式、AI 验证融合、超卖反弹检测、K 线持久化与增量更新、24h/7d 价格位置）——该模块已在 v3.100 精简重构中移除，历史详见 git log 与 `markdown/ALPHAPULSE_ARCHITECTURE.md`
 
-- 📖 **文档完善** - 新增 `ALPHAPULSE_ARCHITECTURE.md`
-  - 详细架构说明（双模式、timeout保护、无锁设计）
-  - 配置指南和使用说明
-  - 技术指标返回值参考
+### v3.4.0 ~ v3.31.x（历史）
+- 🏗️ 模块化架构建立、多 AI 提供商集成与信号融合、技术指标完善、三级别投资策略（后于 v3.120.294 移除）、止盈止损系统重构、追踪止损、价格位置因子缩放、低价格位置策略等
 
-### v3.12.8 (最新版本)
-- 🔧 **API稳定性增强** - 为Kimi API添加指数退避重试机制
-  - 实现 `_call_kimi_with_retry()` 和 `_call_kimi_impl()` 方法
-  - 避免因API超时导致的交易信号丢失
-- 📊 **动态置信度阈值优化** - 实现基于价格位置的动态置信度阈值
-  - 高价位置时自动降低阈值要求，解决QWEN置信度不足警告
-  - 低价位置时保持严格阈值，确保信号质量
-- ⏰ **随机偏移算法修复** - 修复可能导致执行时间在过去的问题
-  - 当随机偏移为负值时，智能生成正偏移
-  - 确保所有定时任务都在未来正确执行
-- 📈 **趋势识别优化** - 在趋势分析中加入价格位置权重因子
-  - 高价位置时降低趋势强度权重，避免高位追涨
-  - 低价位置时增强趋势识别，把握低位机会
-- 🎯 **低价格位置策略** - 创建专门的LowPriceStrategy策略类
-  - 三档分级：极低位（<15%）、低位（15-25%）、偏低（25-35%）
-  - 低价时自动增强买入信号，提高信心度最高50%
-  - 放宽买入条件，增加仓位，提高止盈目标
-  - 已集成到AI管理器的价格位置缩放系统中
-
-### v3.12.7 (2026-01-05)
-- 🐛 **修复综合价格位置显示问题** - 修复"综合位置: 50.0%"始终显示为中性位置的问题
-  - 添加了7天价格区间显示，在日志中同时显示24小时和7天价格区间
-  - 修复composite_price_position传递，确保AI客户端计算的价格位置正确传递
-  - 更新方法签名和调用，确保价格位置能正确传递到解析函数
-  - 价格位置计算：24小时价格位置权重55% + 7日价格位置权重45%
-
-### v3.12.6 (2026-01-04)
-- 🔧 **修复market_data未定义错误** - 更新assess_risk方法签名，添加market_data参数
-- 📊 **7天价格数据完善** - 添加完整的7天价格区间显示
-  - 包含：最高价、最低价、价格区间和当前价格位置百分比
-  - 在测试模式下使用估算值（当前价格的±5%）
-
-### v3.12.5 (2026-01-04)
-- 🐛 **修复变量未定义错误** - 在AI提示词中正确定义composite_price_position变量
-- 🔧 **方法位置修复** - 将_apply_price_position_scaling方法移回AIManager类内
-- 📊 **价格位置因子集成** - 确保价格位置因子能正确应用到AI信号生成和风险控制
-
-### v3.12.4 (2026-01-04)
-- 🔧 **导入错误修复** - 修复risk_manager.py中缺失的List类型导入
-- ✅ **系统验证完成** - 价格位置因子缩放系统完全集成并验证成功
-  - 极低位（<15%）：信号增强30%，风险评分-0.1
-  - 高位（65-75%）：信号减弱30%，风险评分+0.15
-  - 极高位（>85%）：信号减弱50%，风险评分+0.3
-
-### v3.12.3 (2026-01-04)
-- 🎯 **价格位置因子缩放系统** - 实现基于价格位置的智能信号调整
-  - AI信号动态调整：价格越高买入信号越弱，价格越低买入信号越强
-  - 风险控制增强：根据价格位置自动调整风险评分和仓位大小
-  - 日志信息完善：详细记录价格位置分析和调整原因
-  - 7个价格级别划分，信号倍数1.3x到0.5x，风险系数0.8x到2.0x
-
-### v3.12.2 (2026-01-03)
-- 📊 **综合价格因子增强** - 将7日价格参考纳入AI决策系统
-  - 24小时价格位置权重70% + 7日价格位置权重30%
-  - 多维度振幅分析，结合24小时和7日振幅判断市场波动
-  - 时间框架冲突检测，当24h和7日位置差异>30%时发出警告
-  - 低波动收敛识别和高波动风险识别
-
-### v3.12.1 (2026-01-03)
-- 🛡️ **自适应止损功能** - 实现基于趋势方向的动态止损
-  - 上升趋势：使用较小止损（2%），锁定更多利润
-  - 下降趋势：使用较大止损（4%），给震荡留出空间
-  - 只涨不跌原则：止损价格一旦上移，永不回调
-
-### v3.12.0 (2026-01-02)
-- 🎯 **交易信号优化** - 解决系统过度敏感问题
-  - 趋势强度阈值从0.1提高到0.25
-  - 单次涨幅门槛从0.6%提高到0.8%
-  - RSI超卖标准从35降低到30
-  - 下跌趋势中更严格的买入条件
-
-### v3.11.9 (2026-01-01)
-- 📈 **信号敏感度优化** - 减少小幅波动导致的频繁交易
-  - 趋势强度阈值提高，单次涨幅触发门槛从0.1%提高到0.3%
-  - 小幅波动权重降低55%，趋势共识阈值提高
-  - 0.15%小幅上涨不再满足强买入条件
-
-### v3.10.2
-- 🧠 **AI趋势分析增强** - 新增多时间框架趋势分析，解决AI在下跌趋势中持续给出BUY信号的问题
-  - 基于10/20/50周期计算趋势方向和强度
-  - 优化趋势评分系统，支持微涨微跌检测（0-1%价格变化）
-  - 调整AI决策框架，趋势强度>0.6时强制顺势交易
-  - 保持对价格上涨的正常敏感度，避免过度保守
-
-### v3.10.1 (2024-12-24)
-- 🎯 **追踪止损功能完善** - 实现基于入场价的四阶段追踪止损逻辑
-- 💰 **智能余额管理** - 自动使用全部USDT余额，保留5%缓冲防止爆仓
-- ⚙️ **精度智能适配** - 完美适配OKX交易所0.01张最小交易量要求
-- 🔧 **做空控制优化** - 可配置禁用做空，专注做多策略
-- 🛡️ **风险连续控制** - 新增连续亏损次数限制，防止情绪化交易
-- 🔄 **HOLD信号TP/SL优化** - HOLD信号现在支持完整的追踪止损功能，与BUY信号保持一致
-- 📈 **追踪止损逻辑优化** - 实现真正的追踪止损：止损价格只上升不下降，最大化锁定利润
-- 🕐 **智能调度伪装** - 15分钟周期添加随机时间偏移（±3分钟），模拟人为交易行为规避风控检测
-
-### v3.11.0 (2025-12-26)
-- 🛡️ **BUY信号专项优化器** - 基于2025-12-25交易损失分析，防止高风险买入信号
-  - **多因子风险检测**：价格位置(>85%)、RSI(>65)、ATR(<0.2%)、趋势强度
-  - **累积风险控制**：3个及以上风险因素强制转为HOLD信号
-  - **信号增强机制**：低位+超卖+强趋势+成交量放大增强BUY信号
-  - **提供商特定优化**：针对qwen、deepseek等不同AI提供商的历史表现优化
-  - **详细日志追踪**：完整记录每个优化决策，便于事后分析和策略调整
-- 🔍 **增强日志系统** - BUY信号优化过程全程追踪，包括风险因素检测、信号转换原因等
-- ⚙️ **配置修复** - 修复AI Manager配置中缺失的enable_signal_optimization属性
-- 📈 **性能监控增强** - 新增缓存性能监控模块，实时追踪命中率和成本节省
-
-### v3.10.0 (2024-12-24)
-- 🚀 **Qwen模型升级** - qwen-turbo → qwq-plus，推理能力更强，支持复杂市场分析
-- 📊 **小数配置完善** - 止盈止损百分比支持小数配置（如1.5%、2.75%）
-- 🛠️ **多级止盈优化** - 修复重复创建问题，增加本地缓存和价格容差机制
-- 🔧 **止盈止损系统重构** - 支持普通模式/智能模式/多级模式，按投资类型自动配置
-
-### v3.9.0-v3.9.9
-- 📈 **多级止盈系统** - 支持2-3级分批止盈，不同投资类型差异化配置
-- 🧮 **智能止盈止损** - 动态调整止盈止损价位，支持追踪止损
-- 🎯 **投资类型配置** - 保守型/中等型/激进型三级别投资策略
-- ⚙️ **配置系统升级** - 完整的配置验证和回退机制
-
-### v3.8.0-v3.8.9
-- 📊 **订单管理优化** - 改进订单识别逻辑，防止误删和重复创建
-- ⚙️ **价格容差调整** - 优化价格匹配精度，适配交易所价格精度
-- 🛠️ **缓存机制增强** - 添加本地缓存，提高订单匹配效率
-
-### v3.5.0-v3.7.9
-- 📊 **AI信号融合增强** - 新增加权平均和置信度优先策略
-- 🚀 **订单执行优化** - 改进部分成交处理，支持反向开仓
-- 🛡️ **暴跌检测升级** - 多时间框架暴跌检测，分级预警机制
-- 🔍 **横盘识别精确化** - 币种特异性参数，BTC/ETH/SHIB不同阈值
-- 💡 **日志系统智能化** - 按日期自动切分，线程安全写入
-
-### v3.4.0-v3.4.9
-- 🏗️ **架构重构** - 全新模块化设计，子包收纳方式
-- 🤖 **AI系统集成** - 多提供商支持，信号融合决策
-- 📈 **技术指标完善** - RSI、MACD、ADX、布林带、ATR全套指标
-- 🎯 **策略体系建立** - 三级别投资策略，动态参数调整
-- ⚡ **性能优化** - 异步处理、缓存机制、批量操作
-
-### v3.0.0-v3.3.9
-- 🏗️ **架构重构** - 全新模块化设计，子包收纳方式
-- 🤖 **AI系统集成** - 多提供商支持，信号融合决策
-- 📈 **技术指标完善** - RSI、MACD、ADX、布林带、ATR全套指标
-- 🎯 **策略体系建立** - 三级别投资策略，动态参数调整
-- ⚡ **性能优化** - 异步处理、缓存机制、批量操作
-
-### v2.x 版本
-- 重构版，功能完整实现
-- 基础交易策略和风控体系
-- 单AI信号支持
-
-### v1.x 版本
-- 原始版本，单文件实现
-- 基础交易功能
+### v3.0.0 ~ v3.3.x（历史）
+- 基础交易功能、基础交易策略和风控体系、单 AI 信号支持
 
 ---
 
-**免责声明**：本项目仅供学习和研究使用，不构成投资建议。使用本软件进行交易产生的任何损失，作者和贡献者不承担任何责任。请理性投资，注意风险。"}
-
+**免责声明**：本项目仅供学习和研究使用，不构成投资建议。使用本软件进行交易产生的任何损失，作者和贡献者不承担任何责任。请理性投资，注意风险。
