@@ -34,6 +34,11 @@ class OrderService:
         self._stop_orders: Dict[str, str] = {}
         self._pos_mode: str = self.POS_MODE_UNKNOWN
         self._pos_mode_detected: bool = False
+        # 2026-12 AQ-015 B3 ②a: posMode 检测失败标记 (查询异常/错误码/空数据)。
+        # 检测失败时仍按 one-way 兼容口径继续 (登记绿测钉住该口径, 见
+        # test_stop_loss_posside_fix.py / test_zero_behavior_golden.py), 但必须
+        # 留 critical 审计痕并置位本标记, 供对账/审计链路识别"模式不明"订单。
+        self._pos_mode_uncertain: bool = False
 
     def _detect_pos_mode(self) -> str:
         """查询 OKX 账户配置，识别持仓模式（one-way / hedge）。
@@ -43,6 +48,11 @@ class OrderService:
 
         检测失败时 fallback 到 one-way（posSide="net"），原因是 OKX 账户默认是
         单向持仓，且 "net" 是兼容性最强的取值。
+
+        2026-12 AQ-015 B3 ②a: 检测"失败"(接口异常/非零码/空数据) 与"接口
+        不可用"(ccxt 未暴露) 分开留痕 —— 失败路径置 ``_pos_mode_uncertain``
+        并记 critical 审计 (方向: 宁可不撤不平, 不可错单; 模式不明订单必须
+        可追溯)。返回值口径保持不变 (登记绿测钉住 fallback 行为)。
         """
         if self._pos_mode_detected:
             return self._pos_mode
@@ -61,14 +71,24 @@ class OrderService:
                 response = method()
                 ensure_okx_success(response, "account config")
                 raw = first_data(response) or {}
+                if not raw:
+                    # 成功码但无数据 = 无法确认模式, 按检测失败留痕
+                    raise ValueError("empty account config data")
                 pos_mode = raw.get("posMode", self.POS_MODE_ONEWAY)
+                if pos_mode not in (self.POS_MODE_ONEWAY, self.POS_MODE_HEDGE):
+                    raise ValueError(f"unrecognized posMode: {pos_mode!r}")
                 self._pos_mode = pos_mode
+                self._pos_mode_uncertain = False
                 logger.info(f"[posMode] OKX 账户持仓模式: {pos_mode}")
         except Exception as e:
-            logger.warning(
-                f"[posMode] 检测失败，fallback 到 one-way (posSide=net): {e}"
+            logger.critical(
+                "[posMode][审计] 持仓模式检测失败，按 one-way 兼容口径继续 "
+                "(posSide=net)，本服务后续订单标记为模式不明: %s",
+                e,
+                exc_info=True,
             )
             self._pos_mode = self.POS_MODE_ONEWAY
+            self._pos_mode_uncertain = True
         finally:
             self._pos_mode_detected = True
         return self._pos_mode
@@ -93,6 +113,7 @@ class OrderService:
         """重置 posMode 缓存（用于测试或模式切换后）。"""
         self._pos_mode = self.POS_MODE_UNKNOWN
         self._pos_mode_detected = False
+        self._pos_mode_uncertain = False
 
     async def create_order(
         self,
@@ -302,11 +323,16 @@ class OrderService:
             params["postOnly"] = "true"
 
         pos_mode = self._detect_pos_mode()
+        is_reduce_intent = intent in {OrderIntent.CLOSE, OrderIntent.REDUCE}
         if pos_mode == self.POS_MODE_HEDGE:
-            if position_side not in {"long", "short"}:
-                raise ValueError("position_side is required in hedge mode")
-            params["posSide"] = position_side
-        if intent in {OrderIntent.CLOSE, OrderIntent.REDUCE}:
+            # 2026-12 AQ-015 B3 ②a: hedge 模式 posSide 与订单意图/方向对齐。
+            # 平仓/只减单缺 posSide 不再直接拒单 —— 按方向确定性推导
+            # (sell 只可能减多腿, buy 只可能减空腿); 开仓单缺 posSide 仍拒单
+            # (无法区分新开与误标的平仓, 宁可不单不可错单)。
+            params["posSide"] = self._resolve_hedge_pos_side(
+                side, intent, position_side
+            )
+        if is_reduce_intent:
             params["reduceOnly"] = "true"
             if pos_mode != self.POS_MODE_HEDGE:
                 params["posSide"] = "net"
@@ -321,6 +347,58 @@ class OrderService:
         if price is not None:
             raw.setdefault("avgPx", format_okx_number(price))
         return parse_okx_order(raw, symbol, amount)
+
+    @staticmethod
+    def _resolve_hedge_pos_side(
+        side: str, intent: OrderIntent, position_side: str
+    ) -> str:
+        """hedge 模式下解析并校验 posSide 腿字段 (AQ-009#3 显式校验)。
+
+        平仓/只减语义 (CLOSE/REDUCE): sell 只能减多腿 (posSide=long),
+        buy 只能减空腿 (posSide=short) —— 方向唯一确定, 调用方缺省时按
+        此推导; 调用方显式传值但与方向矛盾时拒单 (防撤错侧/反手错单)。
+
+        开仓语义 (OPEN): buy 开多腿, sell 开空腿; 缺 position_side 时拒单
+        —— 开仓方向无法从 reduceOnly 缺失反推调用方是否误把平仓标成开仓,
+        宁可不单不可错单 (fail-closed + 审计)。
+
+        Args:
+            side: 订单方向 (buy/sell)
+            intent: 订单意图 (OPEN/CLOSE/REDUCE)
+            position_side: 调用方传入的腿字段 (可空)
+
+        Returns:
+            校验/推导后的 posSide ("long"/"short")
+
+        Raises:
+            ValueError: 方向与腿矛盾, 或开仓单缺腿字段 (拒单并留审计)
+        """
+        is_reduce_intent = intent in {OrderIntent.CLOSE, OrderIntent.REDUCE}
+        if is_reduce_intent:
+            # 平仓/只减: 方向唯一确定腿归属
+            expected = "long" if side == "sell" else "short"
+            if position_side and position_side != expected:
+                raise ValueError(
+                    "hedge mode posSide mismatch: side="
+                    f"{side} intent={intent.value} requires posSide="
+                    f"{expected}, got {position_side!r} (拒单, 防错侧单)"
+                )
+            return expected
+        # 开仓: buy→long / sell→short; 缺腿字段拒单 (fail-closed)
+        expected = "long" if side == "buy" else "short"
+        if not position_side:
+            raise ValueError(
+                "position_side is required in hedge mode "
+                f"(side={side}, intent={intent.value}; 开仓单缺腿字段拒单, "
+                "宁可不单不可错单)"
+            )
+        if position_side != expected:
+            raise ValueError(
+                "hedge mode posSide mismatch: side="
+                f"{side} intent={intent.value} requires posSide="
+                f"{expected}, got {position_side!r} (拒单, 防错向开仓)"
+            )
+        return position_side
 
     @staticmethod
     def _ensure_okx_order_item_success(
