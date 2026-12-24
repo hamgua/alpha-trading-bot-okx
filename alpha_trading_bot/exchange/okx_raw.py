@@ -97,9 +97,7 @@ def ensure_okx_success(response: Dict[str, Any], operation: str) -> None:
     for item in response.get("data") or []:
         if isinstance(item, dict) and item.get("sCode") is not None:
             if str(item.get("sCode")) not in ("0", ""):
-                raise RuntimeError(
-                    f"OKX {operation} 条目 sCode 非 0: {response!r}"
-                )
+                raise RuntimeError(f"OKX {operation} 条目 sCode 非 0: {response!r}")
 
 
 def first_data(response: Dict[str, Any]) -> Dict[str, Any]:

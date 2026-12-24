@@ -13,7 +13,6 @@ from .okx_raw import (
     get_callable,
     okx_inst_id_from_symbol,
     require_float,
-    to_float,
 )
 
 logger = logging.getLogger(__name__)
@@ -101,17 +100,13 @@ class MarketDataService:
         raw = data[0]
         # AQ-015 D1: ticker 关键字段坏数/非有限显式抛错 (由 get_ticker 降级处理)
         last = require_float(raw.get("last"), "last", "ticker")
-        open_24h = require_float(
-            raw.get("open24h"), "open24h", "ticker", default=0.0
-        )
+        open_24h = require_float(raw.get("open24h"), "open24h", "ticker", default=0.0)
         percentage = ((last - open_24h) / open_24h * 100) if open_24h > 0 else 0.0
 
         return {
             "symbol": self.symbol,
             "last": last,
-            "high": require_float(
-                raw.get("high24h"), "high24h", "ticker", default=0.0
-            ),
+            "high": require_float(raw.get("high24h"), "high24h", "ticker", default=0.0),
             "low": require_float(raw.get("low24h"), "low24h", "ticker", default=0.0),
             "baseVolume": require_float(
                 raw.get("volCcy24h"), "volCcy24h", "ticker", default=0.0

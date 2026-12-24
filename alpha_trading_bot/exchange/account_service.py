@@ -12,7 +12,6 @@ from .okx_raw import (
     get_callable,
     okx_inst_id_from_symbol,
     require_float,
-    to_float,
 )
 
 logger = logging.getLogger(__name__)
@@ -93,12 +92,13 @@ class AccountService:
                     # AQ-015 D1/D4: 坏数显式抛错, 不再静默归零
                     for field in ("availEq", "availBal", "cashBal"):
                         value = detail.get(field)
-                        if value is None or (isinstance(value, str) and not value.strip()):
+                        if value is None or (
+                            isinstance(value, str) and not value.strip()
+                        ):
                             continue
                         return require_float(value, field, "account balance")
                     raise ValueError(
-                        "account balance 响应缺少可用的 USDT 余额字段: "
-                        f"{detail!r}"
+                        "account balance 响应缺少可用的 USDT 余额字段: " f"{detail!r}"
                     )
         return 0.0
 
@@ -110,7 +110,9 @@ class AccountService:
                 if detail.get("ccy") == "USDT":
                     # eq 是币种总权益，不能回退到开仓后下降的可用保证金。
                     # AQ-015 D1: 坏数显式抛错 (由 get_equity 统一记录并降级)
-                    eq = require_float(detail.get("eq"), "eq", "account balance", default=0.0)
+                    eq = require_float(
+                        detail.get("eq"), "eq", "account balance", default=0.0
+                    )
                     if eq > 0:
                         return eq
                     cash_bal = require_float(
