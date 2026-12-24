@@ -5,6 +5,7 @@
 
 import asyncio
 import logging
+import math
 import time
 from typing import Any, Dict, List, Optional
 
@@ -103,7 +104,22 @@ class ExchangeClient:
             None, lambda: self.exchange.fetch_time()
         )
         local_time_ms = int(time.time() * 1000)
-        drift_ms = abs(server_time_ms - local_time_ms)
+        # AQ-015 R6 修复: 非有限 (NaN/inf) 偏移对普通比较恒为 False →
+        # 旧实现静默穿透启动。现在无效读取显式拒启 (按失败处理)。
+        try:
+            server_time_val = float(server_time_ms)
+        except (TypeError, ValueError) as e:
+            raise NetworkError(
+                f"服务器时间读取无效 (无法解析: {server_time_ms!r})，拒绝启动"
+            ) from e
+        drift_ms = abs(server_time_val - local_time_ms)
+        if not math.isfinite(drift_ms):
+            logger.error(
+                f"服务器时间偏移非有限 ({server_time_ms!r})，判为无效读取，拒绝启动"
+            )
+            raise NetworkError(
+                f"服务器时间偏移非有限 ({server_time_ms!r})，判为无效读取，拒绝启动"
+            )
         if drift_ms > 25_000:
             logger.error(
                 f"服务器时间偏移 {drift_ms}ms 超过 OKX 容差 30s，"

@@ -331,16 +331,10 @@ async def test_r6_clock_drift_refuses_startup_and_warns(
     )
 
 
+# AQ-015 已修复 (client.initialize drift 加 math.isfinite 守卫):
+# NaN/inf 偏移判为无效读取 → NetworkError 拒启。
+# 原 strict xfail 登记已翻绿, 移除标记。
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-009#1 (验收节原文): '双符号偏移10000正常、10001告警、25000告警、"
-        "25001拒启，含非有限和运行期过期'。现状: client.py 偏移判定为 "
-        "drift > 25_000 / > 10_000 的普通比较, NaN 偏移对两者皆 False → "
-        "非有限偏移静默穿透启动。缺陷暴露, 不发绿灯、不修生产代码。"
-    ),
-)
 async def test_r6_nan_drift_must_not_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     """R6 [E]: 非有限 (NaN) 时钟偏移必须被拒, 不得静默穿透。"""
     _install_fake_ccxt(monkeypatch)
