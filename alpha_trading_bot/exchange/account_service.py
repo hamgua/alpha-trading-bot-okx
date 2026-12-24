@@ -4,12 +4,14 @@
 
 import asyncio
 import logging
+import math
 from typing import Dict, Any, Optional
 
 from .okx_raw import (
     ensure_okx_success,
     get_callable,
     okx_inst_id_from_symbol,
+    require_float,
     to_float,
 )
 
@@ -30,24 +32,33 @@ class AccountService:
         self._last_query_failed: bool = False
 
     async def get_balance(self) -> float:
-        """获取可用USDT余额"""
+        """获取可用USDT余额 (AQ-015 D4 修复: 查询失败不再伪装 0.0)。
+
+        三态贯穿 (AQ-009#2):
+        - 成功有数 → float 余额
+        - 成功但无 USDT 明细 → 0.0 (真实零余额口径)
+        - 查询失败/坏数据 → 异常显式传播, 调用方按失败处理,
+          不得与真实 0 余额混淆 (旧实现 except 后静默 return 0.0)
+        """
+        method = get_callable(
+            self.exchange,
+            "private_get_account_balance",
+            "privateGetAccountBalance",
+        )
+        if method is None:
+            raise RuntimeError("OKX raw account balance endpoint is unavailable")
         try:
-            method = get_callable(
-                self.exchange,
-                "private_get_account_balance",
-                "privateGetAccountBalance",
+            usdt_available = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: self._get_okx_usdt_balance(method({"ccy": "USDT"}))
             )
-            if method is not None:
-                usdt_available = await asyncio.get_running_loop().run_in_executor(
-                    None, lambda: self._get_okx_usdt_balance(method({"ccy": "USDT"}))
-                )
-            else:
-                raise RuntimeError("OKX raw account balance endpoint is unavailable")
-            logger.info(f"可用USDT余额: {usdt_available}")
-            return float(usdt_available)
         except Exception as e:
-            logger.error(f"获取余额失败: {e}")
-            return 0.0
+            # AQ-015 D4: 失败显式传播, 不再静默归零
+            logger.error(f"获取余额失败 (显式传播, 不伪装 0.0): {e}")
+            raise
+        if not math.isfinite(usdt_available):
+            raise RuntimeError(f"余额读取非有限, 判为无效: {usdt_available!r}")
+        logger.info(f"可用USDT余额: {usdt_available}")
+        return float(usdt_available)
 
     async def get_equity(self) -> float:
         """获取账户USDT总权益（含占用保证金与未实现盈亏，供回撤总闸使用）。
@@ -79,11 +90,15 @@ class AccountService:
         for account in response.get("data") or []:
             for detail in account.get("details") or []:
                 if detail.get("ccy") == "USDT":
-                    return to_float(
-                        detail.get("availEq"),
-                        to_float(
-                            detail.get("availBal"), to_float(detail.get("cashBal"))
-                        ),
+                    # AQ-015 D1/D4: 坏数显式抛错, 不再静默归零
+                    for field in ("availEq", "availBal", "cashBal"):
+                        value = detail.get(field)
+                        if value is None or (isinstance(value, str) and not value.strip()):
+                            continue
+                        return require_float(value, field, "account balance")
+                    raise ValueError(
+                        "account balance 响应缺少可用的 USDT 余额字段: "
+                        f"{detail!r}"
                     )
         return 0.0
 
@@ -94,15 +109,22 @@ class AccountService:
             for detail in account.get("details") or []:
                 if detail.get("ccy") == "USDT":
                     # eq 是币种总权益，不能回退到开仓后下降的可用保证金。
-                    eq = to_float(detail.get("eq"), 0.0)
+                    # AQ-015 D1: 坏数显式抛错 (由 get_equity 统一记录并降级)
+                    eq = require_float(detail.get("eq"), "eq", "account balance", default=0.0)
                     if eq > 0:
                         return eq
-                    cash_bal = to_float(detail.get("cashBal"), 0.0)
+                    cash_bal = require_float(
+                        detail.get("cashBal"), "cashBal", "account balance", default=0.0
+                    )
                     if cash_bal > 0:
-                        return cash_bal + to_float(detail.get("upl"), 0.0)
+                        return cash_bal + require_float(
+                            detail.get("upl"), "upl", "account balance", default=0.0
+                        )
                     logger.warning("[权益查询] USDT 总权益字段缺失，跳过回撤刷新")
                     return 0.0
-            total_eq = to_float(account.get("totalEq"), 0.0)
+            total_eq = require_float(
+                account.get("totalEq"), "totalEq", "account balance", default=0.0
+            )
             if total_eq > 0:
                 return total_eq
         return 0.0
@@ -246,7 +268,8 @@ class AccountService:
         ensure_okx_success(response, "positions")
         positions = []
         for raw in response.get("data") or []:
-            contracts = to_float(raw.get("pos"))
+            # AQ-015 D1: 持仓数量/入场价坏数显式抛错, 不再静默归零
+            contracts = require_float(raw.get("pos"), "pos", "positions")
             if contracts == 0:
                 continue
             raw_side = raw.get("posSide")
@@ -258,8 +281,12 @@ class AccountService:
                     "symbol": self.symbol,
                     "side": side,
                     "contracts": contracts,
-                    "entryPrice": to_float(raw.get("avgPx")),
-                    "unrealizedPnl": to_float(raw.get("upl")),
+                    "entryPrice": require_float(
+                        raw.get("avgPx"), "avgPx", "positions", default=0.0
+                    ),
+                    "unrealizedPnl": require_float(
+                        raw.get("upl"), "upl", "positions", default=0.0
+                    ),
                     "info": raw,
                 }
             )

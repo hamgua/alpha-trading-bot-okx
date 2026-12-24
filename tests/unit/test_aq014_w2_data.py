@@ -71,17 +71,10 @@ class _FailingBalanceExchange:
         raise RuntimeError("injected: balance endpoint down")
 
 
+# AQ-015 已修复 (D4 三态贯穿): AccountService.get_balance 失败显式抛错,
+# 不再静默返回 0.0 冒充真实余额; 容量链区分"余额为0"与"查询失败"。
+# 原 strict xfail 登记已翻绿, 移除标记。
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-009#2 (验收节原文): '……NaN、缺价或未决冲突冻结新增/清理/结算……'"
-        "三态须贯穿读单与查仓。D4 矩阵基准: '余额查询失败 → 冻结新增写; 不误判"
-        "为 0 余额清仓'。现状: AccountService.get_balance 对端点异常 except 后"
-        "静默 return 0.0, 把'查询失败'与'真实 0 余额'混为一谈 (三态未贯穿)。"
-        "缺陷暴露, 不发绿灯、不修生产代码。"
-    ),
-)
 async def test_d4_balance_query_failure_must_not_masquerade_as_zero() -> None:
     """D4 [E]: 余额查询失败必须显式可辨 (raise/None), 不得静默返回 0.0。"""
     service = AccountService(_FailingBalanceExchange(), SYMBOL)

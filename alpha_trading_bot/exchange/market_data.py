@@ -4,12 +4,14 @@
 
 import asyncio
 import logging
+import math
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from .okx_raw import (
     ensure_okx_success,
     get_callable,
     okx_inst_id_from_symbol,
+    require_float,
     to_float,
 )
 
@@ -65,14 +67,16 @@ class MarketDataService:
         for raw in response.get("data") or []:
             if len(raw) < 6:
                 continue
+            # AQ-015 D1: K线字段坏数/非有限显式抛错, 不再静默归零;
+            # 异常由 get_ohlcv 统一记录并降级为空列表 (后续链路 fail-closed)
             candles.append(
                 [
-                    int(to_float(raw[0])),
-                    to_float(raw[1]),
-                    to_float(raw[2]),
-                    to_float(raw[3]),
-                    to_float(raw[4]),
-                    to_float(raw[5]),
+                    int(require_float(raw[0], "ts", "candles")),
+                    require_float(raw[1], "open", "candles"),
+                    require_float(raw[2], "high", "candles"),
+                    require_float(raw[3], "low", "candles"),
+                    require_float(raw[4], "close", "candles"),
+                    require_float(raw[5], "vol", "candles"),
                 ]
             )
         candles.sort(key=lambda candle: candle[0])
@@ -86,16 +90,23 @@ class MarketDataService:
             return {}
 
         raw = data[0]
-        last = to_float(raw.get("last"))
-        open_24h = to_float(raw.get("open24h"))
+        # AQ-015 D1: ticker 关键字段坏数/非有限显式抛错 (由 get_ticker 降级处理)
+        last = require_float(raw.get("last"), "last", "ticker")
+        open_24h = require_float(
+            raw.get("open24h"), "open24h", "ticker", default=0.0
+        )
         percentage = ((last - open_24h) / open_24h * 100) if open_24h > 0 else 0.0
 
         return {
             "symbol": self.symbol,
             "last": last,
-            "high": to_float(raw.get("high24h")),
-            "low": to_float(raw.get("low24h")),
-            "baseVolume": to_float(raw.get("volCcy24h")),
+            "high": require_float(
+                raw.get("high24h"), "high24h", "ticker", default=0.0
+            ),
+            "low": require_float(raw.get("low24h"), "low24h", "ticker", default=0.0),
+            "baseVolume": require_float(
+                raw.get("volCcy24h"), "volCcy24h", "ticker", default=0.0
+            ),
             "percentage": percentage,
             "info": raw,
         }
@@ -314,27 +325,37 @@ class MarketDataService:
             max_position_usage: 最大使用余额比例 (默认30%)
 
         Returns:
-            最大可交易 BTC 数量（全精度公式值）；余额非正时返回 0.0
+            最大可交易 BTC 数量（全精度公式值）；余额非正或余额未知时返回 0.0
+
+        Raises:
+            无 —— 但失败与"真空"分口径留审计 (AQ-015 D4):
+            查询失败/余额非有限 → "余额未知"拒绝容量; 余额为 0 → "无法开仓"。
         """
         try:
+            # AQ-015 D4: 余额查询失败 (get_balance 已改为显式抛错) 与
+            # "余额为 0" 严格区分, 两者都拒绝给出可下单容量, 但审计日志
+            # 口径不同, 不得把查询失败伪装成余额为 0。
             balance = await get_balance_func()
-            if balance <= 0:
-                logger.warning("余额为0，无法开仓")
-                return 0.0
-
-            safe_balance = balance * max_position_usage
-            btc_amount = (safe_balance * leverage) / price
-
-            logger.info(
-                f"最大可交易 BTC 数量: {btc_amount:.8f} "
-                f"(余额:{balance} USDT, 使用比例:{max_position_usage * 100:.0f}%, "
-                f"杠杆:{leverage}x, 价格:{price})"
-            )
-            return btc_amount
-
         except Exception as e:
-            logger.error(f"计算最大可交易 BTC 数量失败: {e}")
+            logger.error(f"[容量] 余额查询失败, 拒绝给出可下单容量: {e}")
             return 0.0
+
+        if balance is None or not math.isfinite(balance):
+            logger.warning(f"[容量] 余额未知/非有限 ({balance!r}), 拒绝给出可下单容量")
+            return 0.0
+        if balance <= 0:
+            logger.warning("余额为0，无法开仓")
+            return 0.0
+
+        safe_balance = balance * max_position_usage
+        btc_amount = (safe_balance * leverage) / price
+
+        logger.info(
+            f"最大可交易 BTC 数量: {btc_amount:.8f} "
+            f"(余额:{balance} USDT, 使用比例:{max_position_usage * 100:.0f}%, "
+            f"杠杆:{leverage}x, 价格:{price})"
+        )
+        return btc_amount
 
 
 def create_market_data_service(exchange, symbol: str) -> MarketDataService:
