@@ -23,8 +23,16 @@ def calculate_cycle_timing(
     offset_range: int,
     random_offset: int,
 ) -> CycleTiming:
-    """计算下一轮执行时间，保持 TradingScheduler 原有行为。"""
-    min_wait = max(30, cycle_minutes * 20)
+    """计算下一轮执行时间。
+
+    等待下限为完整周期（cycle_minutes*60 秒，保留 30 秒绝对下限兼容
+    短周期配置），保证"当前时刻 + min_wait 之后才进入下一周期计算"，
+    消除随机偏移贴网格拉近导致的周期缩短（AQ-013D）。
+    当网格+偏移不足 min_wait 时，next_time 被钳制到 now + min_wait，
+    此时返回的 random_offset 为请求值而非实际生效偏移，
+    实际等待时长以 wait_seconds 为准（调度日志输出该值）。
+    """
+    min_wait = max(30, cycle_minutes * 60)
 
     current_minute = now.minute
     current_second = now.second
@@ -44,10 +52,10 @@ def calculate_cycle_timing(
     wait_seconds = (next_time - now).total_seconds()
 
     if wait_seconds < min_wait:
-        clamped_offset = min(offset_range, min_wait - seconds_to_next)
-        random_offset = clamped_offset
-        next_time = base_time + timedelta(seconds=clamped_offset)
-        wait_seconds = (next_time - now).total_seconds()
+        # 下限保护：直接钳制到 now + min_wait，不再贴回网格点，
+        # 保证相邻周期等待不低于完整周期
+        next_time = now + timedelta(seconds=min_wait)
+        wait_seconds = float(min_wait)
 
     return CycleTiming(
         next_time=next_time,

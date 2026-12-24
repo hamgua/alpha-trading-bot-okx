@@ -340,7 +340,7 @@ def test_scheduler_next_cycle_seconds_golden_output() -> None:
         dt.now.return_value = datetime(2026, 6, 11, 14, 7, 30)
         dt.side_effect = lambda *args, **kwargs: datetime(*args, **kwargs)
 
-        assert scheduler.get_next_cycle_seconds() == 570.0
+        assert scheduler.get_next_cycle_seconds() == 900.0
 
 
 def test_cycle_timing_and_lifecycle_state_golden_outputs() -> None:
@@ -351,9 +351,10 @@ def test_cycle_timing_and_lifecycle_state_golden_outputs() -> None:
         random_offset=120,
     )
 
-    assert timing.wait_seconds == 570.0
+    # AQ-013D 后：网格 450 秒 + 偏移 120 秒不足 900 秒下限 → 钳制到 now + 900
+    assert timing.wait_seconds == 900.0
     assert timing.random_offset == 120
-    assert timing.next_time == datetime(2026, 6, 11, 14, 17, 0)
+    assert timing.next_time == datetime(2026, 6, 11, 14, 22, 30)
     assert derive_lifecycle_state(False) == TradingLifecycleState.NO_POSITION
     assert derive_lifecycle_state(True, "sl-1") == TradingLifecycleState.STOP_PROTECTED
     assert (

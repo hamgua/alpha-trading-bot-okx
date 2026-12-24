@@ -10,6 +10,9 @@ services:
       - ./.env:/app/.env:ro
       - ./logs:/app/logs
       - ./data_json:/app/data_json
+      # ./data 承载 standard 模式状态目录 data/trading_state：
+      # 回撤锁（高水位/停机闩）与持仓状态，容器重建不得丢失
+      - ./data:/app/data
     environment:
       TZ: Asia/Shanghai
     dns:
