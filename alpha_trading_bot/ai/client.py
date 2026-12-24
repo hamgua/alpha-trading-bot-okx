@@ -414,27 +414,26 @@ class AIClient:
                 "integrator": None,
             }
 
-            # 检查缓存
+            # AQ-015 B4⑨ (AQ-009#11): 缓存命中不再跳过集成层。
+            # 旧行为: 命中分支直接返回缓存信号, 跳过 integrator.process,
+            # 直调路径写入的集成语义字段 (is_high_risk/is_low_opportunity/
+            # price_level) 在命中路径缺失, 后段安全层 (R/R 过滤、翻转守卫、
+            # BTC 检测、降级阻断等) 全部被绕过, 两路径语义不一致。
+            # 现行为: 缓存值作为 original_signal/original_confidence 输入
+            # integrator.process, 与直调路径共用同一下游代码。
+            from_cache = False
             if self._enable_cache and self._cache:
                 cached = self._cache.get_with_confidence(market_data)
                 if cached is not None:
-                    cached_signal, cached_confidence = cached
-                    # P0-1: 缓存命中同样补齐执行层门禁需要的置信度/溯源
-                    market_data["final_confidence"] = cached_confidence
-                    market_data["ai_final_confidence"] = cached_confidence
+                    from_cache = True
+                    original_signal, original_confidence = cached
                     self._last_signal_trace["cache_hit"] = True
-                    self._last_signal_trace["integrator"] = {
-                        "original_signal": cached_signal,
-                        "original_confidence": cached_confidence,
-                        "final_signal": cached_signal,
-                        "final_confidence": cached_confidence,
-                        "adjustments": ["cache_hit"],
-                    }
-                    return cached_signal
 
+            if from_cache:
+                # 命中路径: 跳过 LLM/快车道, 直落集成层 (下方共用代码)
+                pass
             # 获取原始信号（Jev 快车道优先；低置信/故障时升级 LLM）
-            # _fast_lane=None（默认）时本分支不生效，零行为变化
-            if self._fast_lane is not None:
+            elif self._fast_lane is not None:
                 fast_result = await self._fast_lane.decide(market_data)
                 # P1: Jev 段（adopted/escalated 都记录）
                 self._last_signal_trace["jev"] = {
@@ -522,18 +521,32 @@ class AIClient:
             # P1: 集成器段（记录最终信号/置信度/调整项）。
             # 置于 degraded-buy 改写之后：final_signal 与实际返回严格一致
             # （降级路径改写为 HOLD 后，trace 记录改写后的值）。
+            # AQ-015 B4⑨: 缓存命中路径的 adjustments 以 "cache_hit" 打头
+            # (P0-1 溯源语义保留), 后接集成器真实调整项。
+            trace_adjustments: list = []
+            if from_cache:
+                trace_adjustments.append("cache_hit")
+            trace_adjustments.extend(result.adjustments_made or [])
             self._last_signal_trace["integrator"] = {
                 "original_signal": original_signal,
                 "original_confidence": confidence_float,
                 "final_signal": result.final_signal,
                 "final_confidence": result.final_confidence,
-                "adjustments": list(result.adjustments_made or []),
+                "adjustments": trace_adjustments,
             }
 
             # 写入缓存
+            # AQ-015 B4⑨ 写入点调整: 缓存集成前的 AI 原始判断
+            # (original_signal/original_confidence), 而非集成终态:
+            # - 命中时以原始值为输入重跑集成层, 可精确复现直调路径终态
+            #   (若缓存终态再作为输入二次集成, SignalOptimizer 等阶段会
+            #   对已调整值叠加折扣/加成, 每次命中复合漂移);
+            # - 避免缓存已被降级的信号 (集成层临时降级不污染缓存,
+            #   下个命中周期重新裁决);
+            # - 副作用: HOLD 短 TTL 判定 (set 内) 改按 AI 原始信号口径。
             if self._enable_cache and self._cache:
                 self._cache.set(
-                    market_data, result.final_signal, result.final_confidence
+                    market_data, original_signal, confidence_float
                 )
 
             return result.final_signal

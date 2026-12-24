@@ -45,20 +45,12 @@ def _market_data(price: float = 60000.0) -> Dict[str, Any]:
     }
 
 
-@pytest.mark.xfail(
-    reason=(
-        "AQ-009#11: 缓存命中路径直接返回缓存信号并跳过 integrator, "
-        "直调路径写入的集成语义字段 (is_high_risk/is_low_opportunity/"
-        "price_level) 在命中路径缺失, 两路径集成/门禁语义不一致。"
-        "当前不成立 → xfail; 不发绿灯, 不得改为 xfail_strict 通过。"
-    )
-)
 @pytest.mark.asyncio
 async def test_cache_hit_path_keeps_integration_semantics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """[E] 缓存命中不得跳过集成语义: 命中路径应与直调路径产出一致的
-    market_data 集成字段。"""
+    """[E→已修复] 缓存命中不得跳过集成语义: 命中路径应与直调路径产出
+    一致的 market_data 集成字段 (AQ-015 B4⑨ 翻绿为正式断言)。"""
     client = _make_client(monkeypatch)
 
     # 直调路径 (第一次, 冷缓存): 真实 integrator 处理并写回集成字段
@@ -74,7 +66,8 @@ async def test_cache_hit_path_keeps_integration_semantics(
     )
     assert signal_cached == signal_direct
 
-    # 一致性断言 (AQ-009#11 修复目标): 命中路径也必须提供集成语义字段
+    # 一致性断言 (AQ-009#11 修复目标, AQ-015 B4⑨ 已达成): 命中路径也必须
+    # 提供集成语义字段
     for key in ("is_high_risk", "is_low_opportunity", "price_level"):
         assert key in md_cached, (
             f"缓存命中路径缺少集成语义字段 {key} (直调路径存在: "
