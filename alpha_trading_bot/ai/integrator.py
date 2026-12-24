@@ -885,6 +885,19 @@ class AISignalIntegrator:
         # - oversold_rebound 拄底通道: 与 AQ-012A 极端超卖豁免/R/R 过滤
         #   豁免同思路 (执行层仍有 1h 动量守卫/每日上限/半仓兑底,
         #   见 2026-11-24 底部捕获系列修复)。
+        # AQ-015 风审 P2-2 备案 (有意保留的口径差异, 非缺陷):
+        #   本豁免只看 mode==oversold_rebound, 不要求 RSI≤
+        #   EXTREME_OVERSOLD_RSI_MAX(10), 宽于 ④/AQ-012A 的
+        #   extreme_oversold 同口径。理由: 超卖拄底通道 (oversold_rebound)
+        #   在 2026-11-24 底部捕获系列修复中已被审定为 RSI 21.4/16.2 等
+        #   非极端超卖语境下仍可通行 (自带 oversold_buy_position_factor
+        #   半仓 + 1h 动量守卫 + 每日上限 + ATR 止损兜底); 若此处收紧到
+        #   RSI≤10 会同口径化地回退该已审定语义 (既有测试语境 RSI
+        #   21.4/16.2/5.9 会被重新拦截)。④ (B4④ 趋势门禁) 的豁免面向
+        #   "下跌日逆势开多" 风险, 与 AQ-012A 翻转豁免严格同口径;
+        #   ⑫-a 面向 "高波动开仓" 风险, 豁免对象是拄底通道本身。
+        #   锚定测试: test_aq015b4b5_native_buy_trend_gate.py::
+        #   TestAtrGateOversoldDipExemption。
         if (
             original_signal in ("BUY", "SHORT")
             and not technically_flipped

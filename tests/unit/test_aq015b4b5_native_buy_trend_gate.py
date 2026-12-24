@@ -189,6 +189,61 @@ class TestNativeBuyTrendGateComponent:
         assert not any("AI原生BUY趋势对齐门禁" in adj for adj in result.adjustments_made)
 
 
+class TestAtrGateOversoldDipExemption:
+    """AQ-015 风审 P2-2 锚定: ⑫-a 的 oversold_rebound 拄底豁免有意宽于
+    ④/AQ-012A 的 extreme_oversold (RSI≤10) 口径。
+
+    备案理由 (integrator.py 步骤 1.3 注释): 超卖拄底通道在
+    2026-11-24 底部捕获系列修复中已被审定为 RSI 21.4 等非极端超卖
+    语境下仍可通行 (自带半仓+1h 动量守卫+每日上限+ATR 止损兜底);
+    收紧到 RSI≤10 会回退该已审定语义。本组测试把该差异双向锚定:
+    拄底通道豁免生效 / 非拄底语境同条件仍被拦。
+    """
+
+    def _high_atr_market_data(self, rsi: float = 21.4) -> dict:
+        return {
+            "price": 60685.0,
+            "price_history": [60600.0] * 20,
+            "technical": {
+                "rsi": rsi,
+                "atr_percent": 0.0107,  # 1.07% > MAX_TRADE_ATR_PERCENT (0.55%)
+            },
+        }
+
+    def test_oversold_rebound_exempt_without_extreme_rsi(self) -> None:
+        """mode=oversold_rebound + RSI 21.4 (非极端超卖) + 高 ATR →
+        原生 BUY 不被 ⑫-a 降级 (有意保留的宽口径, 与既有底部捕获
+        测试语境一致)。"""
+        integ = _make_integrator()
+        integ.adaptive_buy = MagicMock()
+        integ.adaptive_buy.should_buy.return_value = SimpleNamespace(
+            can_buy=True, mode="oversold_rebound", confidence=0.40
+        )
+        result = integ.process(
+            market_data=self._high_atr_market_data(rsi=21.4),
+            original_signal="BUY",
+            original_confidence=0.70,
+        )
+        assert result.final_signal == "BUY"
+        assert not any("ATR 开仓门禁" in adj for adj in result.adjustments_made)
+
+    def test_non_dip_mode_still_blocked_at_high_atr(self) -> None:
+        """对照组: 同语境非拄底模式 (trend_confirmation) → ⑫-a 仍拦截,
+        证明豁免由 oversold_rebound 通道触发而非门禁失效。"""
+        integ = _make_integrator()
+        integ.adaptive_buy = MagicMock()
+        integ.adaptive_buy.should_buy.return_value = SimpleNamespace(
+            can_buy=True, mode="trend_confirmation", confidence=0.40
+        )
+        result = integ.process(
+            market_data=self._high_atr_market_data(rsi=21.4),
+            original_signal="BUY",
+            original_confidence=0.70,
+        )
+        assert result.final_signal == "HOLD"
+        assert any("ATR 开仓门禁" in adj for adj in result.adjustments_made)
+
+
 class TestNativeBuyTrendGateCycle:
     """周期级: tests/harness/ 装置驱动 (真实 TradingBot 主通道)。"""
 
