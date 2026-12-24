@@ -227,7 +227,10 @@ async def test_r7_obs_a_standard_main_channel_has_no_atr_open_gate() -> None:
 
 def test_r7_obs_b_standard_has_no_absolute_confidence_floor() -> None:
     """[N] 观察项 b (期望表原文): 'standard 无 0.50 绝对下限 (adaptive 有)'
-    —— 源码级现状登记, 不判缺陷。"""
+    —— AQ-015 合流翻绿: ⑫-b (提交 3bcba37) 已在 bot.py
+    _effective_open_confidence_gate 返回前钳制到 MIN_TRADE_CONFIDENCE_FLOOR,
+    不对称 b 已消除。本测试按合流后新口径扫描: 双侧均存在 0.50 绝对下限,
+    standard 侧须走 _effective_open_confidence_gate 钳制路径。"""
     bot_src = (REPO_ROOT / "alpha_trading_bot/core/bot.py").read_text(
         encoding="utf-8"
     )
@@ -237,8 +240,13 @@ def test_r7_obs_b_standard_has_no_absolute_confidence_floor() -> None:
     assert "MIN_TRADE_CONFIDENCE_FLOOR" in adaptive_src, (
         "adaptive 侧存在 0.50 绝对下限 clamp (现状)"
     )
-    assert "MIN_TRADE_CONFIDENCE_FLOOR" not in bot_src, (
-        "现状登记: standard 侧无 0.50 绝对下限引用 (不对称 b, 待人工确认)"
+    assert "MIN_TRADE_CONFIDENCE_FLOOR" in bot_src, (
+        "AQ-015 ⑫-b 已修复: standard 侧须有 0.50 绝对下限引用 "
+        "(bot.py _effective_open_confidence_gate 钳制, 不对称 b 翻绿)"
+    )
+    assert "max(base, MIN_TRADE_CONFIDENCE_FLOOR)" in bot_src, (
+        "AQ-015 ⑫-b 新口径: standard 侧门禁须在 _effective_open_confidence_gate "
+        "返回前实际钳制到 MIN_TRADE_CONFIDENCE_FLOOR"
     )
 
 
@@ -262,15 +270,31 @@ async def test_r7_obs_c_standard_short_side_has_24h_gate() -> None:
 
 def test_r7_obs_d_structure_24h_threshold_stricter_than_nothing_looser_than_aq012a() -> None:
     """[N] 观察项 d (期望表原文): '结构方向 24h 一致性阈值 (±3.0%) 与
-    AQ-012A (任何负值) 严格度不同' —— 源码级现状登记, 不判缺陷。"""
+    AQ-012A (任何负值) 严格度不同' —— AQ-015 合流翻绿: ⑫-d (提交
+    59693f8) 已将 market_structure.py 24h 一致性门槛改为
+    STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT (默认 0.0, 取更严格一侧),
+    与 AQ-012A 同口径; 原 ±3.0 内联字面量已移除。本测试按合流后新
+    口径扫描。"""
     src = (REPO_ROOT / "alpha_trading_bot/ai/market_structure.py").read_text(
         encoding="utf-8"
     )
-    assert "change_percent <= -3.0" in src and "change_percent >= 3.0" in src, (
-        "现状: 结构方向 24h 一致性门槛为 ±3.0% (market_structure.py)"
+    assert "change_percent <= -3.0" not in src and "change_percent >= 3.0" not in src, (
+        "AQ-015 ⑫-d 已修复: 原 ±3.0% 内联字面量须已移除"
+        " (market_structure.py)"
+    )
+    assert "STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT" in src, (
+        "AQ-015 ⑫-d 新口径: 24h 一致性门槛须走 "
+        "STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT 常量"
+    )
+    thresholds_src = (REPO_ROOT / "alpha_trading_bot/config/thresholds.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT", "0.0"' in thresholds_src, (
+        "AQ-015 ⑫-d 新口径: 默认值须为 0.0 (与 AQ-012A 严格度对齐, "
+        "任何负 24h 涨跌即冲突)"
     )
     # AQ-012A (提交 1cb2927) 对 HOLD→BUY 翻转的口径是 24h<0 即禁 ——
-    # 两者严格度不同 (±3.0 vs 任何负值), 按期望表登记待人工确认。
+    # ⑫-d 后两者已同口径, 不对称 d 消除 (AQ-015 合流翻绿)。
 
 
 # ======================================================================
