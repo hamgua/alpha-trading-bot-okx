@@ -107,6 +107,13 @@ class TradingBot:
         # P1 fix: 交易执行中标记（周期超时时改用软等待, 防止硬取消
         # 把 "市价单已成交、止损单未创建" 的窗口切成裸仓）
         self._trade_execution_in_progress = False
+        # AQ-015 ③ 开仓互斥: 进程内异步锁 (同一时刻仅一笔开仓在途;
+        # 主通道 + 超卖抄底/高潮做空/趋势跟踪独立通道全部经 _open_position
+        # 收口)。惰性创建避免无事件循环环境下构造。
+        self._open_position_lock: Optional[asyncio.Lock] = None
+        # AQ-015 ③ 启动对账兜底: 重启后首轮开仓前先与交易所对账,
+        # 确认交易所无仓才允许开 (STARTUP_SYNC_ONLY 语义之上的兜底)
+        self._startup_open_reconciled = False
 
     @property
     def exchange(self):
@@ -2523,6 +2530,54 @@ class TradingBot:
             return entry_price * (1 - tp_dist)
         return entry_price * (1 + tp_dist)
 
+    async def _confirm_exchange_flat(self) -> bool:
+        """AQ-015 ③: 启动对账兜底 —— 确认交易所侧无持仓 (带验证链)。
+
+        重启后首轮开仓前调用: 交易所仍有仓 (本地状态丢失/未同步) 时
+        同步本地并拒绝开仓; 查询失败/验证不足 → 无法确认 → 拒绝开仓
+        (保守方向)。
+
+        Returns:
+            True → 确认交易所无仓 (允许开仓); False → 拒绝开仓。
+        """
+        get_position = getattr(self._exchange, "get_position", None)
+        if not inspect.iscoroutinefunction(get_position):
+            # 替身/旧式客户端未暴露异步持仓查询 → 跳过启动对账
+            # (保持 ③ 之前行为, 不因对账阻断开仓)
+            return True
+        try:
+            position_data = await get_position()
+        except Exception as e:
+            logger.warning(f"[开仓对账] 启动对账查询失败，无法确认无仓，拒绝开仓: {e}")
+            return False
+        if position_data is not None and not isinstance(position_data, dict):
+            # 不可解析响应兜底: 生产 ExchangeClient.get_position 只返回
+            # dict/None, 此分支仅替身/旧式客户端未配置 get_position 时
+            # 命中 —— 无仓位证据 → 按无仓继续 (与 ③ 之前行为一致)
+            logger.warning(
+                "[开仓对账] 启动对账持仓响应不可解析，按无仓继续开仓流程"
+            )
+            position_data = None
+        if position_data is None:
+            # 首查空 → 追加验证 (与 ①b 同口径), 防瞬时空响应放行重复开仓
+            position_data, verify_failed = await self._verify_empty_position()
+            if verify_failed:
+                logger.warning(
+                    "[开仓对账] 启动对账首查空且验证失败，无法确认无仓，拒绝开仓"
+                )
+                return False
+            if position_data is not None and not isinstance(position_data, dict):
+                # 同上: 验证链替身响应不可解析 → 按无仓继续
+                position_data = None
+        if position_data is not None:
+            logger.warning(
+                "[开仓对账] 启动对账发现交易所持仓，同步本地状态并拒绝开仓 "
+                "(AQ-015 ③ 重启兜底)"
+            )
+            self.position_manager.update_from_exchange(position_data)
+            return False
+        return True
+
     async def _open_position(
         self,
         price: float,
@@ -2533,20 +2588,40 @@ class TradingBot:
         tp_price_override: Optional[float] = None,
         origin: str = "ai",
     ) -> bool:
-        """开仓包装: 设置在途交易标记 (P1: 周期超时软等待, 防硬取消)"""
-        self._trade_execution_in_progress = True
-        try:
-            return await self._open_position_impl(
-                price=price,
-                size_factor=size_factor,
-                side=side,
-                atr_percent=atr_percent,
-                stop_price_override=stop_price_override,
-                tp_price_override=tp_price_override,
-                origin=origin,
-            )
-        finally:
-            self._trade_execution_in_progress = False
+        """开仓包装: 设置在途交易标记 (P1: 周期超时软等待, 防硬取消)
+
+        AQ-015 ③ 开仓互斥: 进程内 asyncio.Lock 收口全部开仓路径
+        (主通道 + 超卖抄底/高潮做空/趋势跟踪独立通道), 同一时刻仅一笔
+        开仓在途; 锁内二次确认本地无仓 (并发第二笔拒绝) + 重启后首轮
+        开仓前交易所对账兜底 (_confirm_exchange_flat)。
+        """
+        if self._open_position_lock is None:
+            self._open_position_lock = asyncio.Lock()
+        async with self._open_position_lock:
+            # 锁内二次确认: 并发/重复开仓尝试在互斥窗口后看到已有仓位 → 拒绝
+            if self.position_manager.has_position():
+                logger.warning(
+                    "[开仓互斥] 本地已有持仓，拒绝开仓 (AQ-015 ③ 同一时刻仅一笔)"
+                )
+                return False
+            # 重启后首轮开仓兜底: 先与交易所对账, 确认无仓才放行
+            if not self._startup_open_reconciled:
+                if not await self._confirm_exchange_flat():
+                    return False
+                self._startup_open_reconciled = True
+            self._trade_execution_in_progress = True
+            try:
+                return await self._open_position_impl(
+                    price=price,
+                    size_factor=size_factor,
+                    side=side,
+                    atr_percent=atr_percent,
+                    stop_price_override=stop_price_override,
+                    tp_price_override=tp_price_override,
+                    origin=origin,
+                )
+            finally:
+                self._trade_execution_in_progress = False
 
     async def _open_position_impl(
         self,
