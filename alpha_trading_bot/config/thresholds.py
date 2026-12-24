@@ -948,6 +948,22 @@ ADAPTIVE_FLIP_MAX_DAILY_DECLINE = float(
     os.getenv("ADAPTIVE_FLIP_MAX_DAILY_DECLINE", "0.0")
 )
 
+# AQ-015 B4④: AI 原生 BUY 趋势对齐门禁 (AQ-012A 的对称补全)。
+# W6b 周期级实跑缺陷: 24h 单边下跌日 (结构 bearish 语境), standard
+# 主通道 AI 原生 BUY 不经任何趋势/bearish 门禁直接开多; AQ-012A 只拦
+# 技术翻转 (HOLD→BUY), 不拦 AI 原生 BUY。设计完全参照 AQ-012A:
+# 同判据 (24h 涨跌 < -ADAPTIVE_FLIP_MAX_DAILY_DECLINE, 默认任何负值;
+# 市场结构方向 short / 因冲突降级 none)、同极端超卖豁免口径、
+# 默认启用 + env 可关。命中即降级 BUY→HOLD 并记录 adjustment。
+# 与 R9 (decision_engine adaptive bearish/强下跌门禁) 的语义分工:
+# 本门禁在 AI 信号层 (integrator, standard/adaptive 共用 AIClient 路径),
+# R9 在 adaptive 决策层结构/趋势维度; 命中本门禁的信号已降为 HOLD,
+# 不再进入 R9 的做多拦截分支, 无双重拦截语义混淆。
+# 引用方: ai/integrator.py 步骤 1.2 (AI 原生 BUY 趋势对齐门禁)
+STANDARD_NATIVE_BUY_TREND_GATE_ENABLED = (
+    os.getenv("STANDARD_NATIVE_BUY_TREND_GATE_ENABLED", "true").lower() == "true"
+)
+
 # 技术翻转信号置信度上限（默认 0.65）
 # 2026-11-24 13:43 回放: AI 原始 HOLD 55%, 技术翻转 BUY 后经
 # high_price_buy_optimizer 固定 "+15% 严重超卖" 规则加成 → 61.8%,
