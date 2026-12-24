@@ -1,13 +1,13 @@
 """AQ-014 W6b 期望表"待人工确认的模式不对称" 4 项 —— AQ-015 修复批次。
 
-AQ-015 修复状态 (2026-07): a/c/d 已修复并翻绿为正式断言 (对应提交
-带 AQ-015 项号); b 待协调者决策 (需改 bot.py, 超出允许范围)。
+AQ-015 修复状态 (2026-07): a/b/c/d 四项均已修复并翻绿为正式断言
+(对应提交带 AQ-015 项号)。
 
 a. [已修复 AQ-015 B4⑫-a] standard 主通道 ATR 开仓门禁 —— 集成层
    步骤 1.3 对齐 adaptive MAX_TRADE_ATR_PERCENT 禁开口径。
-b. [待决策] standard 无 0.50 绝对下限 (MIN_TRADE_CONFIDENCE_FLOOR 只
-   约束 decision_engine; 修复需改 bot._effective_open_confidence_gate,
-   bot.py 不在 AQ-015 允许改动范围)。
+b. [已修复 AQ-015 ⑫-b] standard 开仓门禁 0.50 绝对下限 ——
+   bot._effective_open_confidence_gate 返回前钳制到
+   MIN_TRADE_CONFIDENCE_FLOOR (min_confidence_open=0 关闭语义保留)。
 c. [已修复 AQ-015 B5⑫] adaptive 结构 SHORT / bearish SHORT 补
    _short_entry_trend_block (24h 逆势门禁)。
 d. [已修复 AQ-015 B4⑫-d] 结构 24h 一致性门槛与 AQ-012A 严格度对齐
@@ -73,19 +73,19 @@ async def test_asymmetry_a_standard_should_honor_atr_open_gate() -> None:
 
 
 # ======================================================================
-# b. standard 无 0.50 绝对下限
+# b. standard 开仓门禁 0.50 绝对下限 (AQ-015 ⑫-b 已修复, 翻绿)
 # ======================================================================
 
 
-@pytest.mark.xfail(
-    reason=(
-        "AQ-014 W6b 模式不对称 (b): standard 无 0.50 绝对下限 —— "
-        "MIN_TRADE_CONFIDENCE_FLOOR 只约束 decision_engine (adaptive 侧), "
-        "standard 开仓门禁可被配置到 0.50 以下。按现状记录, 待人工确认。"
-    )
-)
 def test_asymmetry_b_standard_gate_has_no_absolute_floor() -> None:
-    """理想: standard 开仓门禁不得低于 adaptive 侧绝对下限 0.50。"""
+    """对称化后: standard 开仓门禁不得低于 adaptive 侧绝对下限 0.50。
+
+    AQ-015 ⑫-b: bot._effective_open_confidence_gate 返回前钳制到
+    MIN_TRADE_CONFIDENCE_FLOOR=0.50 (与 decision_engine._confidence_gate
+    同源); min_confidence_open=0 的关闭语义保留 (0 不钳制)。
+    """
+    from alpha_trading_bot.config.thresholds import MIN_TRADE_CONFIDENCE_FLOOR
+
     config = MagicMock()
     trading = TradingConfig()
     object.__setattr__(trading, "min_confidence_open", 0.30)  # 模拟 env 下调
@@ -94,9 +94,15 @@ def test_asymmetry_b_standard_gate_has_no_absolute_floor() -> None:
     bot.config = config
     gate = bot._effective_open_confidence_gate(0.0)
     assert gate >= 0.50, (
-        f"standard 门禁 {gate} 无 0.50 绝对下限 (adaptive 侧有 "
-        "MIN_TRADE_CONFIDENCE_FLOOR), 不对称 (b) 现状"
+        f"standard 门禁 {gate} 应钳制到绝对下限 "
+        f"MIN_TRADE_CONFIDENCE_FLOOR={MIN_TRADE_CONFIDENCE_FLOOR} (AQ-015 ⑫-b)"
     )
+    # 强化断言: env 下调 0.30 被精确钳制到下限 (而非仅仅不低于)
+    assert gate == pytest.approx(MIN_TRADE_CONFIDENCE_FLOOR)
+    # 关闭语义保留: min_confidence_open=0 时原样返回 0, 不钳制
+    object.__setattr__(trading, "min_confidence_open", 0.0)
+    assert bot._effective_open_confidence_gate(0.0) == 0.0
+    assert bot._effective_open_confidence_gate(9.0) == 0.0
 
 
 # ======================================================================
