@@ -932,9 +932,7 @@ class AdaptiveTradingBot:
                 self._update_strategy_weights(closed)
                 # AQ-015 B5 (AQ-010 P0-2): 熔断接线 —— 持仓消失补记的真实
                 # 盈亏喂入风控委托链 record_trade_result (小数口径)
-                self._feed_trade_result_to_risk_manager(
-                    self._last_close_pnl_percent
-                )
+                self._feed_trade_result_to_risk_manager(self._last_close_pnl_percent)
                 logger.info(
                     "[学习] 平仓补记成功: side=%s close_type=%s quality=%s pnl=%.4f%%",
                     close_info.get("side"),
@@ -964,9 +962,7 @@ class AdaptiveTradingBot:
                     "outcome": "loss" if pnl_percent < 0 else "win",
                 }
             )
-            logger.info(
-                f"[熔断] 已喂入交易结果至风控链路: pnl={pnl_percent:.4f}"
-            )
+            logger.info(f"[熔断] 已喂入交易结果至风控链路: pnl={pnl_percent:.4f}")
         except Exception as e:
             logger.warning(f"[熔断] 喂入交易结果失败 (不影响主流程): {e}")
 
