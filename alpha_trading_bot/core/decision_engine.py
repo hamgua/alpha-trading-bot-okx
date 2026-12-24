@@ -891,6 +891,13 @@ class DecisionEngine:
                 and not has_position
                 and self._config.trading.allow_short_selling
             ):
+                # AQ-015 B5⑫: 24h 逆势做空门禁——与其余做空分支对齐
+                # (常规 SHORT 决策 / 策略 SHORT 覆盖 / SELL 高质量覆盖 /
+                # repeated missed short 均调用 _short_entry_trend_block,
+                # 结构覆盖分支原缺失)。2026-09-20 loss-structure-fix / R7。
+                trend_block = self._short_entry_trend_block(market_data)
+                if trend_block is not None:
+                    return trend_block
                 confidence_block = self._confidence_gate("short", selected, market_data)
                 if confidence_block:
                     return confidence_block
@@ -914,6 +921,11 @@ class DecisionEngine:
                 and not has_position
                 and self._config.trading.allow_short_selling
             ):
+                # AQ-015 B5⑫: 24h 逆势做空门禁 (与上方结构 SHORT 分支、
+                # 其余做空分支同口径, 见各自注释)。
+                trend_block = self._short_entry_trend_block(market_data)
+                if trend_block is not None:
+                    return trend_block
                 confidence_block = self._confidence_gate("short", selected, market_data)
                 if confidence_block:
                     return confidence_block

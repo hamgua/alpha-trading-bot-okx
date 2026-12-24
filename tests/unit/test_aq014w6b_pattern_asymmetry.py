@@ -112,17 +112,17 @@ class _SelectedStub:
     reasons: List[str] = field(default_factory=list)
 
 
-@pytest.mark.xfail(
-    reason=(
-        "AQ-014 W6b 模式不对称 (c): 结构 SHORT / bearish SHORT 覆盖路径 "
-        "不查 _short_entry_trend_block (24h 逆势门禁), 24h 大涨日仍可开空。"
-        "按现状记录, 待人工确认。"
-    )
-)
 def test_asymmetry_c_structural_short_lacks_24h_gate() -> None:
-    """理想: 24h 大涨日 (+4% > 逆势门禁 1.5%) 结构 SHORT 也应被拦截。"""
+    """对称化后: 24h 大涨日 (+4% > 逆势门禁 1.5%) 结构 SHORT 被拦截。
+
+    AQ-015 B5⑫: 结构 SHORT / bearish SHORT 覆盖分支补挂
+    _short_entry_trend_block (与其余做空分支对齐)。
+    """
     config = MagicMock()
     config.trading.allow_short_selling = True
+    # AQ-015 B5⑫: MagicMock 配置缺省属性非数值会使门禁 fail-open;
+    # 显式置为 TradingConfig 默认值 1.5 (与生产一致)。
+    config.trading.short_entry_max_daily_change = 1.5
     config.ai.fusion_threshold = 0.5
     engine = DecisionEngine(config)
     md: Dict[str, Any] = {
@@ -144,8 +144,8 @@ def test_asymmetry_c_structural_short_lacks_24h_gate() -> None:
     }
     decision = engine.make_decision("HOLD", _SelectedStub(), md)
     assert decision.get("action") != "sell", (
-        "理想行为: 24h +4% 大涨日结构 SHORT 应被逆势门禁拦截; "
-        "当前实际放行 = 不对称 (c) 现状"
+        "对称化后: 24h +4% 大涨日结构 SHORT 应被逆势门禁拦截 "
+        "(AQ-015 B5⑫)"
     )
 
 
