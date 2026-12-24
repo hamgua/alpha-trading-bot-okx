@@ -207,6 +207,7 @@ def test_m1_flip_extreme_oversold_rsi10_exempted() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.xfail(
+    strict=True,
     reason=(
         "AQ-014 W6b 观察项: standard 主通道 AI 原生 BUY 不经过 "
         "decision_engine 的 bearish/趋势门禁 (R9 修复只覆盖 adaptive 侧), "

@@ -46,6 +46,7 @@ def _market_data(price: float = 60000.0) -> Dict[str, Any]:
 
 
 @pytest.mark.xfail(
+    strict=True,
     reason=(
         "AQ-009#11: 缓存命中路径直接返回缓存信号并跳过 integrator, "
         "直调路径写入的集成语义字段 (is_high_risk/is_low_opportunity/"

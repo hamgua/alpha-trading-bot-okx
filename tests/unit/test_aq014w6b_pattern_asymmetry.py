@@ -38,6 +38,7 @@ from datetime import datetime
 
 @pytest.mark.asyncio
 @pytest.mark.xfail(
+    strict=True,
     reason=(
         "AQ-014 W6b 模式不对称 (a): standard 主通道无 ATR 开仓门禁 —— "
         "ATR>0.55% 时 decision_engine (adaptive 侧) 禁开, 但 standard bot "
@@ -67,6 +68,7 @@ async def test_asymmetry_a_standard_should_honor_atr_open_gate() -> None:
 
 
 @pytest.mark.xfail(
+    strict=True,
     reason=(
         "AQ-014 W6b 模式不对称 (b): standard 无 0.50 绝对下限 —— "
         "MIN_TRADE_CONFIDENCE_FLOOR 只约束 decision_engine (adaptive 侧), "
@@ -102,6 +104,7 @@ class _SelectedStub:
 
 
 @pytest.mark.xfail(
+    strict=True,
     reason=(
         "AQ-014 W6b 模式不对称 (c): 结构 SHORT / bearish SHORT 覆盖路径 "
         "不查 _short_entry_trend_block (24h 逆势门禁), 24h 大涨日仍可开空。"
@@ -144,6 +147,7 @@ def test_asymmetry_c_structural_short_lacks_24h_gate() -> None:
 
 
 @pytest.mark.xfail(
+    strict=True,
     reason=(
         "AQ-014 W6b 模式不对称 (d): 结构一致性 ±3.0% 与 AQ-012A 0.0% "
         "两套逆势口径严格度不同。按现状记录, 待人工确认。"
