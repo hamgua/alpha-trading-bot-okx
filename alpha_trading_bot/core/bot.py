@@ -1600,116 +1600,184 @@ class TradingBot:
             if not bills:
                 return
             close_side = "sell" if pos.side == "long" else "buy"
-            entry_ts = 0
-            if pm.entry_time:
-                try:
-                    entry_ts = int(
-                        datetime.fromisoformat(pm.entry_time).timestamp() * 1000
-                    )
-                except ValueError:
-                    entry_ts = 0
-            import math
-
-            from ..exchange.okx_raw import okx_inst_id_from_symbol
-
-            realized = 0.0
-            fee_total = 0.0
-            entry_fee = 0.0
-            entry_size = 0.0
-            close_size = 0.0
-            weighted_price = 0.0
-            weight_total = 0.0
-            fills = 0
-            sized_fills = 0
-            seen = set()
-            inst_id = okx_inst_id_from_symbol(symbol)
-            for bill in bills:
-                try:
-                    if bill.get("instId") and bill["instId"] != inst_id:
-                        continue
-                    if bill.get("posSide") not in (None, "", "net", pos.side):
-                        continue
-                    ts = int(bill.get("ts") or 0)
-                    if not entry_ts or not ts or ts < entry_ts - 5000:
-                        continue
-                    px = float(bill.get("fillPx") or 0)
-                    pnl_value = float(bill.get("realizedPnl", ""))
-                    fee = float(bill.get("fee", ""))
-                    size = float(bill.get("fillSz") or 0)
-                    if not all(math.isfinite(v) for v in (px, pnl_value, fee, size)):
-                        continue
-                    if (
-                        px <= 0
-                        or size < 0
-                        or bill.get("feeCcy") not in (None, "", "USDT")
-                    ):
-                        continue
-                    identity = (bill.get("ordId"), bill.get("tradeId"))
-                    if identity[1]:
-                        if identity in seen:
-                            continue
-                        seen.add(identity)
-                    side = str(bill.get("side") or "")
-                    if side != close_side:
-                        if side in ("buy", "sell") and pnl_value == 0:
-                            entry_fee += fee
-                            entry_size += size
-                        continue
-                    # 本地入场时间比交易所成交时间略晚，容许五秒时钟/写入差。
-                    realized += pnl_value
-                    fee_total += fee
-                    weight = size if size > 0 else 1.0
-                    weighted_price += px * weight
-                    weight_total += weight
-                    close_size += size
-                    sized_fills += int(size > 0)
-                    fills += 1
-                except (TypeError, ValueError):
-                    continue
-            if fills == 0:
-                logger.warning(
-                    "[真实PnL] 成交账单无有效平仓方向(%s)成交，保留推断口径",
-                    close_side,
-                )
-                return
-            # 只有覆盖完整数量的记录才能称为确认平仓。
-            if sized_fills != fills or not math.isclose(
-                close_size, pos.amount, rel_tol=1e-6, abs_tol=1e-9
-            ):
-                logger.warning(
-                    "[真实PnL] 平仓数量不完整或跨仓位，成交 %.6f / 持仓 %.6f，暂不确认盈亏",
-                    close_size,
-                    pos.amount,
-                )
-                return
-            fill_px = weighted_price / weight_total
-            entry_fee_complete = bool(sized_fills) and math.isclose(
-                entry_size, pos.amount, rel_tol=1e-6, abs_tol=1e-9
+            entry_ts = self._entry_timestamp_ms(pm.entry_time)
+            fill = self._extract_close_fill_from_bills(
+                bills, pos, close_side, entry_ts, symbol
             )
-            # 仅数量吻合时计入开仓费，否则只声明已确认的平仓侧净额。
-            if entry_fee_complete:
-                fee_total += entry_fee
-            pnl = realized + fee_total
-            pnl_percent = (
-                (fill_px - pm.entry_price) / pm.entry_price * 100
-                if pos.side == "long" and pm.entry_price > 0
-                else (
-                    (pm.entry_price - fill_px) / pm.entry_price * 100
-                    if pm.entry_price > 0
-                    else 0.0
-                )
-            )
+            if fill is None:
+                return
             pm.record_realized_close(
-                exit_price=fill_px,
-                pnl=pnl,
+                exit_price=fill["fill_px"],
+                pnl=fill["pnl"],
                 reason="reconcile_bills",
-                extra=f"realized={realized:+.6f}, fee={fee_total:+.6f}, "
-                f"fills={fills}, pnl≈{pnl_percent:+.2f}%, "
-                f"entry_fee_complete={entry_fee_complete}, "
-                f"quantity_verified={bool(sized_fills)}",
+                extra=self._close_fill_extra(fill, order_id=""),
             )
         except Exception as e:
             logger.warning("[真实PnL] 记录失败 (不影响主流程): %s", e)
+
+    @staticmethod
+    def _entry_timestamp_ms(entry_time: Optional[str]) -> int:
+        """入场时间 (ISO) → 毫秒时间戳; 解析失败返回 0 (不做时间过滤)。"""
+        if not entry_time:
+            return 0
+        try:
+            return int(datetime.fromisoformat(entry_time).timestamp() * 1000)
+        except ValueError:
+            return 0
+
+    @staticmethod
+    def _close_fill_extra(fill: Dict[str, Any], order_id: str = "") -> str:
+        """统一 record_realized_close 的 extra 说明文本 (对账/主动平仓共用)。"""
+        prefix = f"order_id={order_id}, " if order_id else ""
+        return (
+            f"{prefix}realized={fill['realized']:+.6f}, "
+            f"fee={fill['fee_total']:+.6f}, fills={fill['fills']}, "
+            f"pnl≈{fill['pnl_percent']:+.2f}%, "
+            f"entry_fee_complete={fill['entry_fee_complete']}, "
+            f"quantity_verified={fill['quantity_verified']}"
+        )
+
+    def _extract_close_fill_from_bills(
+        self,
+        bills: List[Dict[str, Any]],
+        pos: Any,
+        close_side: str,
+        entry_ts: int,
+        symbol: str,
+        order_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """从成交账单聚合平仓方向成交并核验完整性 (对账/主动平仓共用口径)。
+
+        2026-12-22 AQ-012B: 从 _record_realized_pnl_from_bills 抽取, 供
+        主动平仓成交确认路径复用 (record_realized_close 口径)。去重并核验
+        完整数量, 使用数量加权价和 realizedPnl + 平仓费; 开仓费数量也匹配
+        时才纳入, entry_fee_complete 标记完整性。
+
+        Args:
+            bills: get_trade_bills 规范化后的成交列表。
+            pos: 本次平仓对应的持仓 (Position)。
+            close_side: 平仓方向 (long→sell, short→buy)。
+            entry_ts: 入场毫秒时间戳; 0 表示不做时间过滤。
+            symbol: 交易对, 用于换算 instId 过滤。
+            order_id: 非空时仅统计该订单的成交 (主动平仓确认路径,
+                避免把其他订单/历史成交混入本笔平仓)。
+
+        Returns:
+            成功时含 fill_px/pnl/realized/fee_total/fills/entry_fee_complete/
+            quantity_verified/pnl_percent 的 dict; 无有效成交或数量不完整时
+            返回 None 并已输出 WARNING, 不虚构入账。
+        """
+        import math
+
+        from ..exchange.okx_raw import okx_inst_id_from_symbol
+
+        realized = 0.0
+        fee_total = 0.0
+        entry_fee = 0.0
+        entry_size = 0.0
+        close_size = 0.0
+        weighted_price = 0.0
+        weight_total = 0.0
+        fills = 0
+        sized_fills = 0
+        seen = set()
+        inst_id = okx_inst_id_from_symbol(symbol)
+        for bill in bills:
+            try:
+                if bill.get("instId") and bill["instId"] != inst_id:
+                    continue
+                if bill.get("posSide") not in (None, "", "net", pos.side):
+                    continue
+                # ordId 过滤只针对平仓方向成交 (避免混入其他订单的平仓);
+                # 入场方向成交仍参与开仓费数量核验 (AQ-012B)。
+                if order_id:
+                    bill_side = str(bill.get("side") or "")
+                    if (
+                        bill_side == close_side
+                        and str(bill.get("ordId") or "") != order_id
+                    ):
+                        continue
+                ts = int(bill.get("ts") or 0)
+                if not entry_ts or not ts or ts < entry_ts - 5000:
+                    continue
+                px = float(bill.get("fillPx") or 0)
+                pnl_value = float(bill.get("realizedPnl", ""))
+                fee = float(bill.get("fee", ""))
+                size = float(bill.get("fillSz") or 0)
+                if not all(math.isfinite(v) for v in (px, pnl_value, fee, size)):
+                    continue
+                if (
+                    px <= 0
+                    or size < 0
+                    or bill.get("feeCcy") not in (None, "", "USDT")
+                ):
+                    continue
+                identity = (bill.get("ordId"), bill.get("tradeId"))
+                if identity[1]:
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
+                side = str(bill.get("side") or "")
+                if side != close_side:
+                    if side in ("buy", "sell") and pnl_value == 0:
+                        entry_fee += fee
+                        entry_size += size
+                    continue
+                # 本地入场时间比交易所成交时间略晚，容许五秒时钟/写入差。
+                realized += pnl_value
+                fee_total += fee
+                weight = size if size > 0 else 1.0
+                weighted_price += px * weight
+                weight_total += weight
+                close_size += size
+                sized_fills += int(size > 0)
+                fills += 1
+            except (TypeError, ValueError):
+                continue
+        if fills == 0:
+            logger.warning(
+                "[真实PnL] 成交账单无有效平仓方向(%s)成交，保留推断口径",
+                close_side,
+            )
+            return None
+        # 只有覆盖完整数量的记录才能称为确认平仓。
+        if sized_fills != fills or not math.isclose(
+            close_size, pos.amount, rel_tol=1e-6, abs_tol=1e-9
+        ):
+            logger.warning(
+                "[真实PnL] 平仓数量不完整或跨仓位，成交 %.6f / 持仓 %.6f，暂不确认盈亏",
+                close_size,
+                pos.amount,
+            )
+            return None
+        fill_px = weighted_price / weight_total
+        entry_fee_complete = bool(sized_fills) and math.isclose(
+            entry_size, pos.amount, rel_tol=1e-6, abs_tol=1e-9
+        )
+        # 仅数量吻合时计入开仓费，否则只声明已确认的平仓侧净额。
+        if entry_fee_complete:
+            fee_total += entry_fee
+        pnl = realized + fee_total
+        entry_price = getattr(pos, "entry_price", 0.0) or 0.0
+        pnl_percent = (
+            (fill_px - entry_price) / entry_price * 100
+            if pos.side == "long" and entry_price > 0
+            else (
+                (entry_price - fill_px) / entry_price * 100
+                if entry_price > 0
+                else 0.0
+            )
+        )
+        return {
+            "fill_px": fill_px,
+            "pnl": pnl,
+            "realized": realized,
+            "fee_total": fee_total,
+            "fills": fills,
+            "entry_fee_complete": entry_fee_complete,
+            "quantity_verified": bool(sized_fills),
+            "pnl_percent": pnl_percent,
+        }
 
     @staticmethod
     def _note_channel_skip(
@@ -2890,10 +2958,130 @@ class TradingBot:
         if failed_cancel_ids:
             await self._retry_cancel_algo_orders(failed_cancel_ids)
 
-        self.position_manager.clear_position()
-        # P0-2: 盖平仓时间戳（平仓后冷却门禁，重启可恢复）
-        self.position_manager.mark_last_close()
-        logger.info(f"[平仓] 平仓完成 - 价格:{price}, 数量:{amount}张")
+        # 2026-12-22 AQ-012B: 主动平仓订单提交后确认成交, 用真实成交价/
+        # realized PnL/费用落库。旧路径提交后无任何成交确认, 台账用入场价
+        # 记账 (12-22 04:27 订单 4207137671649751041 停在 open/成交=0,
+        # 持久化记录 close@44963.2 而非实际平仓价 44699.9, pnl 缺省)。
+        realized = await self._confirm_and_record_manual_close(order_id, close_side)
+
+        if realized is not None:
+            # 真实口径已落库 → clear_position 跳过估算记账, 避免双记/虚构价。
+            self.position_manager.clear_position(record_close=False)
+            self.position_manager.mark_last_close()
+            logger.info(
+                f"[平仓] 平仓完成 - 实际成交价:{realized['fill_px']}, "
+                f"真实PnL:{realized['pnl']:+.6f} USDT, 数量:{amount}张"
+            )
+        else:
+            # 降级路径: 保留现有估算记账行为, 但显式标记"平仓未确认",
+            # 不把任何成交价当作真实值入账; 若仓位实际已在交易所侧消失,
+            # 下一周期对账 (_record_realized_pnl_from_bills) 仍可兜底。
+            logger.warning(
+                "[平仓] 平仓未确认: 订单 %s 成交确认失败/超时, "
+                "台账按原有估算口径记账 (非真实成交价), 需人工核对交易所账单",
+                order_id,
+            )
+            self.position_manager.clear_position()
+            # P0-2: 盖平仓时间戳（平仓后冷却门禁，重启可恢复）
+            self.position_manager.mark_last_close()
+            logger.info(f"[平仓] 平仓完成 - 价格:{price}, 数量:{amount}张")
+
+    async def _confirm_and_record_manual_close(
+        self, order_id: str, close_side: str
+    ) -> Optional[Dict[str, Any]]:
+        """确认平仓订单成交并落库真实成交价/PnL/费用 (AQ-012B)。
+
+        只查询不撤单不重下单 (不改订单提交与撤单逻辑)。任何失败返回
+        None 且不抛异常, 由调用方走"平仓未确认"降级路径。
+
+        Returns:
+            成功落库时含 fill_px/pnl 等字段的 dict, 否则 None。
+        """
+        from ..exchange.models.orders import OrderStatus
+
+        order_status = await self._confirm_close_fill(order_id)
+        if order_status is None:
+            logger.warning("[平仓] 成交确认查询不可用: 订单 %s", order_id)
+            return None
+        if order_status.status != OrderStatus.CLOSED or not order_status.has_fill:
+            logger.warning(
+                "[平仓] 平仓订单未完全成交: 订单 %s 状态=%s 成交=%.6f/%.6f",
+                order_id,
+                order_status.status.value,
+                order_status.filled_amount,
+                order_status.requested_amount,
+            )
+            return None
+
+        pm = self.position_manager
+        pos = pm.position
+        if pos is None:
+            return None
+        try:
+            symbol = self.config.exchange.symbol
+            bills = await self._exchange.get_trade_bills(symbol, limit=20)
+            if not bills:
+                logger.warning(
+                    "[平仓] 成交账单为空, 无法确认真实 PnL: 订单 %s", order_id
+                )
+                return None
+            entry_ts = self._entry_timestamp_ms(pm.entry_time)
+            fill = self._extract_close_fill_from_bills(
+                bills, pos, close_side, entry_ts, symbol, order_id=order_id
+            )
+            if fill is None:
+                return None
+            pm.record_realized_close(
+                exit_price=fill["fill_px"],
+                pnl=fill["pnl"],
+                reason="manual_close_confirmed",
+                extra=self._close_fill_extra(fill, order_id=order_id),
+            )
+            return fill
+        except Exception as e:
+            logger.warning("[平仓] 真实 PnL 落库失败 (不影响主流程): %s", e)
+            return None
+
+    async def _confirm_close_fill(self, order_id: str) -> Optional[Any]:
+        """轮询平仓订单状态直到终态或超时 (AQ-012B 成交确认)。
+
+        复用 ExchangeClient.get_order_status (订单详情查询), 只查询、
+        不撤单、不重下单。超时/异常/查询端点不可用时返回 None。
+        """
+        symbol = self.config.exchange.symbol
+        timeout = float(
+            getattr(self._exchange, "_order_confirm_timeout_seconds", 5.0) or 5.0
+        )
+        interval = float(
+            getattr(self._exchange, "_order_confirm_poll_interval_seconds", 0.25)
+            or 0.25
+        )
+        query = getattr(self._exchange, "get_order_status", None)
+        if query is None:
+            logger.warning("[平仓] 交易所客户端不支持订单状态查询, 跳过成交确认")
+            return None
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        latest = None
+        while True:
+            try:
+                latest = await query(order_id, symbol)
+            except Exception as e:
+                logger.warning("[平仓] 成交确认查询异常: 订单 %s: %s", order_id, e)
+                return None
+            if latest.is_terminal:
+                return latest
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                logger.warning(
+                    "[平仓] 成交确认超时 (%.1fs): 订单 %s 仍为状态 %s",
+                    timeout,
+                    order_id,
+                    latest.status.value,
+                )
+                return None
+            await asyncio.sleep(min(interval, remaining))
 
     async def _cancel_protection_orders_before_close(self) -> List[str]:
         """P0: 平仓前取消止损/止盈保护单 (already_gone 视为取消成功)。

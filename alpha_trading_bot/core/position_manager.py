@@ -1040,12 +1040,19 @@ class PositionManager:
         except Exception as e:
             logger.warning(f"[真实PnL] 落库失败 (不影响主流程): {e}")
 
-    def clear_position(self) -> None:
-        """清空持仓信息（并持久化）"""
+    def clear_position(self, record_close: bool = True) -> None:
+        """清空持仓信息（并持久化）。
+
+        Args:
+            record_close: 是否按估算口径记录平仓台账。2026-12-22 AQ-012B:
+                主动平仓成交确认成功后调用方已经 record_realized_close
+                落库真实口径, 此时传 False 跳过估算记账, 避免双记与
+                用入场价虚构成交价。默认 True 保持既有调用方行为不变。
+        """
         logger.info(f"[清仓] 清空持仓信息，原止损单: {self._stop_order_id}")
 
         # 记录平仓交易
-        if self._position:
+        if self._position and record_close:
             # 梦 2026-08-31-profit-long-impl / OC-NEW-4:
             # 显式估算本笔平仓 pnl 百分比并传入, 而不是用默认值 0.0.
             # 适用于 clear_position 的兜底清理(本地持仓与 API 失同步)场景.
