@@ -469,22 +469,16 @@ async def test_o8_replace_failure_alerts_and_retries_next_cycle() -> None:
 
 
 # ======================================================================
-# O9 hedge posSide [E+AQ-009#3 → strict xfail]
+# O9 hedge posSide [E+AQ-009#3 → AQ-015 ②a 已修复翻绿]
 # ======================================================================
 
 
+# AQ-015 已修复 (②a hedge posSide / AQ-009#3 + W7 沙盒清单 1.3, 提交
+# 4c982e3 + 前置 86a67fa): 开仓/平仓/保护性平仓调用点传 position_side
+# 腿字段, 平仓单带 CLOSE intent; OrderService hedge 模式对平仓/只减单
+# 按方向推导 posSide 并显式校验腿-方向一致。双向 (hedge) 模式下单
+# 携带 posSide 腿字段。原 strict xfail 已翻绿移除 (断言保留)。
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-009#3 (验收节原文): '交易意图与净/双向、腿、方向、归属显式校验，"
-        "禁空与仓位侧分字段……'。W7 沙盒清单 1.3: 'hedge posSide：保护单查询/"
-        "取消不按 posSide 过滤（AQ-010 已证），撤错侧风险 | P0 | 预期 FAIL"
-        "（基线无防护）'。现状: standard bot 开平仓单不带 position_side/腿"
-        "字段, 双向模式下单必带 posSide 的期望不成立。缺陷暴露, 不发绿灯、"
-        "不修生产代码。"
-    ),
-)
 async def test_o9_hedge_mode_orders_must_carry_position_side() -> None:
     """O9 [E]: 双向 (hedge) 模式下订单必须携带 posSide 腿字段。"""
     market = _market([("up", 126), ("up", 2)])
@@ -508,22 +502,16 @@ async def test_o9_hedge_mode_orders_must_carry_position_side() -> None:
 
 
 # ======================================================================
-# O10 reduce-only 语义 [E+AQ-009#3 / AQ-010 H-5 → strict xfail]
+# O10 reduce-only 语义 [E+AQ-009#3 / AQ-010 H-5 → AQ-015 ②b 已修复翻绿]
 # ======================================================================
 
 
+# AQ-015 已修复 (②b reduce-only 语义 / AQ-009#3 + AQ-010 H-5, 提交
+# 4c982e3): 标准平仓 + 保护性平仓调用点传 intent=OrderIntent.CLOSE +
+# 被平仓腿; net 模式经 OrderService 归一为 reduceOnly+posSide=net, hedge
+# 模式腿与方向显式校验。平仓单携带 CLOSE/REDUCE intent (reduce-only
+# 语义)。原 strict xfail 已翻绿移除 (断言保留)。
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-009#3 (验收节原文): '……净仓仅显式 CLOSE/REDUCE 加只减……不能"
-        "表达只减的旧写适配器拒派发'。AQ-010 H-5 (交易工程结论原文): 'reduce "
-        "分支无成交确认且不带 reduceOnly……未传 intent（默认 OPEN → 无 "
-        "reduceOnly/posSide）……本地与交易所状态可能漂移'。现状: standard bot "
-        "平仓单未传 CLOSE/REDUCE intent, 无 reduceOnly 保护。缺陷暴露, 不发"
-        "绿灯、不修生产代码。"
-    ),
-)
 async def test_o10_close_order_must_carry_reduce_intent() -> None:
     """O10 [E]: 平仓单必须表达 CLOSE/REDUCE 意图 (reduce-only 语义)。"""
     market = _market([("up", 126)])
