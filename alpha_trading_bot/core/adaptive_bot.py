@@ -360,8 +360,17 @@ class AdaptiveTradingBot:
 
         与 standard 模式 _trading_cycle 同口径: 超时时若有交易执行在途,
         不硬取消 (防止开/平仓被中途打断产生裸仓), 无交易在途才硬取消。
+
+        AQ-015 B5 (AQ-010 H-1): 调度等待移出超时包装 (与 standard
+        bot.py _trading_cycle 口径对齐) —— 等待在前、交易主体在超时包装内。
+        AQ-013D 后等待下限恒 ≥ 完整周期 (15 分钟周期即 ≥900s), 若计入
+        TRADING_CYCLE_TIMEOUT=300s 会在等待阶段被误取消, 交易主体不可达。
+        first_run 语义与在途软等待逻辑保持不变。
         """
-        task = asyncio.ensure_future(self._adaptive_trading_cycle(first_run=first_run))
+        # 1. 等待周期 (H-1: 不计入周期超时)
+        await self.scheduler.wait_for_next_cycle(first_run)
+
+        task = asyncio.ensure_future(self._adaptive_trading_cycle())
         timed_out = False
         try:
             await asyncio.wait_for(
@@ -402,24 +411,21 @@ class AdaptiveTradingBot:
         except Exception as e:
             logger.error(f"[自适应周期] 周期异常: {e}")
 
-    async def _adaptive_trading_cycle(self, first_run: bool = False) -> None:
+    async def _adaptive_trading_cycle(self) -> None:
         """
         自适应交易周期
 
-        流程：
-        1. 等待周期
-        2. 获取市场数据
-        3. 市场环境检测
-        4. 风险状态评估
-        5. 策略选择
-        6. AI信号生成
-        7. 信号融合
-        8. 风险控制检查
-        9. 执行交易
+        流程 (AQ-015 B5 / AQ-010 H-1: 周期等待已移至 _run_cycle_with_timeout,
+        不再计入周期超时, 与 standard bot.py 口径对齐)：
+        1. 获取市场数据
+        2. 市场环境检测
+        3. 风险状态评估
+        4. 策略选择
+        5. AI信号生成
+        6. 信号融合
+        7. 风险控制检查
+        8. 执行交易
         """
-        # 1. 等待周期
-        await self.scheduler.wait_for_next_cycle(first_run)
-
         logger.info("=" * 60)
         logger.info("开始新的自适应交易周期")
         logger.info("=" * 60)
