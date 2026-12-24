@@ -30,7 +30,11 @@ from alpha_trading_bot.config.thresholds import (
     STANDARD_NATIVE_BUY_TREND_GATE_ENABLED,
 )
 
-from tests.harness.runner import IntegratingScriptedAIClient, ScenarioRunner
+from tests.harness.runner import (
+    IntegratingScriptedAIClient,
+    ScenarioRunner,
+    build_harness_config,
+)
 from tests.harness.synthetic_market import SyntheticMarket
 
 
@@ -242,6 +246,126 @@ class TestAtrGateOversoldDipExemption:
         )
         assert result.final_signal == "HOLD"
         assert any("ATR 开仓门禁" in adj for adj in result.adjustments_made)
+
+
+class TestPositionCloseSemanticsExempt:
+    """AQ-015 风审 P2-1 反例: 持仓+平仓语义信号不被 ④/⑫-a 降级。
+
+    bot prompt 持仓语义 (bot.py 平仓分支): 空仓+BUY=平空、多仓+
+    SHORT=平多 —— 这些信号永远不会新开仓, 若被门禁降级 HOLD 会错过
+    保护性离场/止盈。每个反例配同语境的无持仓对照组, 证明拦截条件
+    确实在场 (门禁非空洞) 且豁免由持仓语境触发。
+    """
+
+    @pytest.mark.asyncio
+    async def test_cycle_close_short_not_downgraded_on_down_day(self) -> None:
+        """24h 下跌日持空 + AI 平空 BUY → 不被 ④ 降级, 正常平空。"""
+        market = SyntheticMarket(
+            phases=[("down", 130)],
+            base_price=60000.0,
+            bar_pct=0.0015,  # 24h ≈ -3.5% 负涨跌日 (④ 语境)
+            base_time=datetime(2026, 1, 1),
+        )
+        runner = ScenarioRunner(
+            market,
+            ai_client=IntegratingScriptedAIClient(
+                [
+                    {"signal": "SHORT", "confidence": 0.9},  # 周期1: 开空
+                    {"signal": "HOLD", "confidence": 0.5},  # 周期2: 持有
+                    {"signal": "BUY", "confidence": 0.9},  # 周期3: 平空
+                ]
+            ),
+            config=build_harness_config(
+                min_confidence_open=0.0,
+                min_confidence_close=0.0,  # 隔离考察门禁, 不考察置信度
+                daily_open_limit=99,
+            ),
+        )
+        result = await runner.run(3)
+        assert not result.cycle_errors(), f"周期异常: {result.cycle_errors()}"
+        # 前置: 周期1 确实开出空仓 (反例语境成立)
+        assert result.cycles[0].local_has_position, "前置: 应先开出空仓"
+        close_cycle = result.cycles[2]
+        assert close_cycle.action == "close", (
+            f"P2-1 反例: 24h 下跌日持空平空 BUY 不应被 ④ 降级 "
+            f"(action={close_cycle.action}, detail={close_cycle.detail})"
+        )
+        assert not result.logs_with("AI原生BUY趋势对齐门禁"), (
+            "持仓语境下 ④ 门禁应跳过 (只拦新开仓)"
+        )
+
+    @pytest.mark.asyncio
+    async def test_cycle_close_long_not_downgraded_on_high_atr_day(self) -> None:
+        """高波动日 (ATR>0.55%) 持多 + AI 平多 SHORT → 不被 ⑫-a 降级,
+        正常平多。预置多仓 (FakeExchange 仓位状态直插) 避开开仓链路
+        对平仓语境的干扰。"""
+        from tests.harness.fake_exchange import FakeExchange
+
+        market = SyntheticMarket(
+            phases=[("flat", 122)],
+            base_price=60000.0,
+            bar_pct=0.003,
+            wick=0.006,  # ATR ≈ 1.2% > 0.55% (⑫-a 语境), 横盘非超卖
+            base_time=datetime(2026, 1, 1),
+        )
+        exchange = FakeExchange(market, symbol="BTC/USDT:USDT", balance=1000.0)
+        # 预置多仓 (入场价=当前价, PnL≈0, 隔离止损/冷却语义)
+        exchange._pos_amount = 0.02
+        exchange._pos_side = "long"
+        exchange._pos_entry = market.price
+        runner = ScenarioRunner(
+            market,
+            ai_client=IntegratingScriptedAIClient(
+                [{"signal": "SHORT", "confidence": 0.9}]  # 平多
+            ),
+            config=build_harness_config(
+                min_confidence_open=0.0,
+                min_confidence_close=0.0,
+                daily_open_limit=99,
+            ),
+            exchange=exchange,
+        )
+        result = await runner.run(1)
+        assert not result.cycle_errors(), f"周期异常: {result.cycle_errors()}"
+        cycle = result.cycles[0]
+        assert cycle.action == "close", (
+            f"P2-1 反例: 高波动日持多平多 SHORT 不应被 ⑫-a 降级 "
+            f"(action={cycle.action}, detail={cycle.detail})"
+        )
+        assert not result.logs_with("ATR 开仓门禁"), (
+            "持仓语境下 ⑫-a 门禁应跳过 (只拦新开仓)"
+        )
+
+    @pytest.mark.asyncio
+    async def test_high_atr_gate_active_without_position_control(self) -> None:
+        """对照组: 同高波动语境无持仓 + AI SHORT → ⑫-a 仍拦截,
+        证明上面反例的豁免确由持仓语境触发而非门禁失效。"""
+        market = SyntheticMarket(
+            phases=[("flat", 122)],
+            base_price=60000.0,
+            bar_pct=0.003,
+            wick=0.006,
+            base_time=datetime(2026, 1, 1),
+        )
+        runner = ScenarioRunner(
+            market,
+            ai_client=IntegratingScriptedAIClient(
+                [{"signal": "SHORT", "confidence": 0.9}]
+            ),
+            config=build_harness_config(
+                min_confidence_open=0.0,
+                min_confidence_close=0.0,
+                daily_open_limit=99,
+            ),
+        )
+        result = await runner.run(1)
+        assert not result.cycle_errors(), f"周期异常: {result.cycle_errors()}"
+        assert result.cycles[0].action != "open_short", (
+            "无持仓 + 高波动 SHORT 应被 ⑫-a 拦截 (对照组)"
+        )
+        assert result.logs_with("ATR 开仓门禁"), (
+            "对照组应命中 ⑫-a 归因日志 (证明门禁在场)"
+        )
 
 
 class TestNativeBuyTrendGateCycle:

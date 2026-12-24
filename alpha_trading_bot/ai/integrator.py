@@ -837,6 +837,18 @@ class AISignalIntegrator:
                     f"AdaptiveBuyCondition处理失败: {e}, 位置: {traceback.format_exc(limit=3)}"
                 )
 
+        # ===== 1.15. 持仓语境判定 (AQ-015 风审 P2-1) =====
+        # 步骤 1.2/1.3 门禁只约束 "新开仓", 不拦平仓/同向持有语义:
+        # bot prompt 持仓语义下, 有持仓时方向性信号永不会新开仓
+        # (空仓+BUY=平空 bot.py 平仓分支、多仓+SELL/SHORT=平多、
+        # 同向=继续持有/更新止损), 若把平仓语义信号降级 HOLD 会错过
+        # 保护性离场/止盈。持仓口径兼容两条管线: standard bot 写
+        # market_data["position"] (持仓时非空 dict, 空仓时 {}),
+        # adaptive 写 market_data["has_position"] (bool)。
+        has_open_position = bool(market_data.get("position")) or bool(
+            market_data.get("has_position")
+        )
+
         # ===== 1.2. AI 原生 BUY 趋势对齐门禁 (AQ-015 B4④) =====
         # W6b 周期级实跑缺陷: 24h 单边下跌日 (结构 bearish 语境),
         # standard 主通道 AI 原生 BUY 不经任何趋势/bearish 门禁直接开多;
@@ -851,9 +863,12 @@ class AISignalIntegrator:
         # 本门禁在 AI 信号层 (standard/adaptive 共用 AIClient 路径),
         # R9 在 adaptive 决策层; 命中本门禁的信号已降为 HOLD, 不再进入
         # R9 的做多拦截分支, 无双重拦截语义混淆。
+        # AQ-015 风审 P2-1: 有持仓时跳过 (只拦新开仓, 平空 BUY 等
+        # 平仓语义信号不降级, 见步骤 1.15)。
         if (
             original_signal == "BUY"
             and not technically_flipped
+            and not has_open_position
             and STANDARD_NATIVE_BUY_TREND_GATE_ENABLED
         ):
             native_block_reason = self._native_buy_trend_alignment_block(
@@ -898,9 +913,12 @@ class AISignalIntegrator:
         #   ⑫-a 面向 "高波动开仓" 风险, 豁免对象是拄底通道本身。
         #   锚定测试: test_aq015b4b5_native_buy_trend_gate.py::
         #   TestAtrGateOversoldDipExemption。
+        # AQ-015 风审 P2-1: 有持仓时跳过 (只拦新开仓, 多单+SHORT 平多
+        # 等平仓语义信号不降级, 见步骤 1.15)。
         if (
             original_signal in ("BUY", "SHORT")
             and not technically_flipped
+            and not has_open_position
             and STANDARD_OPEN_ATR_GATE_ENABLED
         ):
             try:
