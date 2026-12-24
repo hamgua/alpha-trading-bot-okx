@@ -167,9 +167,13 @@ async def main() -> None:
     # 确保即使 config 校验失败退出，也能从日志判断实际加载的代码版本。
     # 纯可观测性，零交易行为变更。(dream 2026-09-14-trading-loss-analysis)
     from alpha_trading_bot import __version__ as bot_version
-    from alpha_trading_bot.startup import build_startup_info, git_commit_short
+    from alpha_trading_bot.startup import (
+        build_config_fingerprint,
+        build_startup_info,
+        resolve_commit,
+    )
 
-    git_commit = git_commit_short()
+    git_commit = resolve_commit()
     logger.info(
         "[启动] version=%s commit=%s mode=%s (config 加载前)",
         bot_version,
@@ -243,6 +247,24 @@ async def main() -> None:
             runtime=config.trading.runtime_environment,
             symbol=config.exchange.symbol,
             leverage=config.exchange.leverage,
+        )
+    )
+
+    # 配置指纹 (AQ-013C)：关键有效配置 + 来源标记（env 覆盖 / 代码默认），
+    # 使生产 .env 覆盖可直接从启动日志对账。仅行为参数，不含任何密钥。
+    if args.mode:
+        mode_source = "cli"
+    elif os.getenv("BOT_MODE"):
+        mode_source = "env"
+    else:
+        mode_source = "default"
+    symbol_source = "cli" if args.symbol else "default"
+    logger.info(
+        build_config_fingerprint(
+            config,
+            mode=mode,
+            mode_source=mode_source,
+            symbol_source=symbol_source,
         )
     )
 

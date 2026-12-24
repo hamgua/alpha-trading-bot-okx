@@ -11,8 +11,12 @@
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
-from typing import Optional
+from typing import TYPE_CHECKING, Mapping, Optional, Tuple
+
+if TYPE_CHECKING:  # 仅类型检查期导入，避免运行期耦合与循环依赖
+    from alpha_trading_bot.config.models import Config
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +58,154 @@ def git_commit_short(timeout: float = 5.0) -> str:
         return "unknown"
     commit = (proc.stdout or "").strip()
     return commit if commit else "unknown"
+
+
+def resolve_commit(
+    env: Optional[Mapping[str, str]] = None,
+    timeout: float = 5.0,
+) -> str:
+    """解析版本提交号：GIT_COMMIT 环境变量（构建期注入）> git 仓库 > unknown。
+
+    Docker 镜像内通常没有 .git 目录，构建期可通过 ``--build-arg GIT_COMMIT=xxx``
+    注入提交号（见 Dockerfile）；本地运行则回落到 ``git_commit_short()``
+    读取当前仓库。best-effort，绝不抛出。
+
+    Args:
+        env: 环境变量映射（默认 ``os.environ``；测试可注入）。
+        timeout: git 子进程超时（秒）。
+
+    Returns:
+        短提交号；GIT_COMMIT 未设置/为空/为 ``unknown`` 且 git 不可用时
+        返回 ``"unknown"``。
+    """
+    source_env: Mapping[str, str] = os.environ if env is None else env
+    raw = (source_env.get("GIT_COMMIT") or "").strip()
+    if raw and raw.lower() != "unknown":
+        # 与 git_commit_short 同口径：取首个 token，防多行注入
+        return _clean(raw).split()[0]
+    return git_commit_short(timeout=timeout)
+
+
+def _fmt_bool(value: bool) -> str:
+    """布尔值统一小写输出（与启动标识行风格一致）。"""
+    return "true" if value else "false"
+
+
+def _fingerprint_source(env_vars: Tuple[str, ...], env: Mapping[str, str]) -> str:
+    """来源判定：对应环境变量存在 → env（覆盖），否则 → default（代码默认）。
+
+    仅检查 ``env`` 映射中的键存在性，与 ``Config.from_env()`` 的
+    ``os.getenv`` 读取路径同源，不新增配置读取路径、不读取 .env 文件内容。
+    """
+    return "env" if any(name in env for name in env_vars) else "default"
+
+
+def build_config_fingerprint(
+    config: "Config",
+    mode: str = "unknown",
+    mode_source: str = "default",
+    symbol_source: str = "default",
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """构造单行"配置指纹"：关键有效配置 + 来源标记（env 覆盖 / 代码默认）。
+
+    背景 (AQ-013C)：生产 .env 覆盖代码默认（杠杆/RSI 阈值/犹豫带开关等）
+    而无从对账。本函数在启动时输出影响交易行为的关键有效配置及其来源，
+    使日志可直接对账"实际生效值来自 env 还是代码默认"。
+
+    纯函数：不读文件、不抛错；仅输出行为参数，**禁止**包含任何 API key、
+    密钥、账户信息（脱敏约束，有单测锁定）。
+
+    Args:
+        config: 已加载的 ``Config`` 实例（取有效值）。
+        mode: 运行模式（standard / adaptive）。
+        mode_source: mode 的来源（``cli`` / ``env`` / ``default``）。
+        symbol_source: 交易对的来源（``cli`` / ``default``；env 存在性
+            由 ``OKX_SYMBOL`` 判定，cli 覆盖时传 ``cli``）。
+        env: 环境变量映射（默认 ``os.environ``；测试可注入）。
+
+    Returns:
+        单行字符串，形如::
+
+            [配置指纹] mode=standard(default) test_mode=true(env) leverage=10(env) ...
+
+        每项格式 ``key=value(来源)``，来源 ∈ {env, default, cli}。
+    """
+    source_env: Mapping[str, str] = os.environ if env is None else env
+
+    def source_of(*env_vars: str) -> str:
+        return _fingerprint_source(env_vars, source_env)
+
+    def source_for_symbol() -> str:
+        if symbol_source == "cli":
+            return "cli"
+        return source_of("OKX_SYMBOL")
+
+    trading = config.trading
+    exchange = config.exchange
+
+    # 犹豫带放宽开关：与 thresholds.ADACTIVE_BUY_RELIEF_ENABLED 同源
+    # （os.getenv("ADAPTIVE_BUY_RELIEF_ENABLED", "false")），此处仅复用
+    # env 映射判定，不新增读取路径。
+    relief_value = _fmt_bool(
+        (source_env.get("ADAPTIVE_BUY_RELIEF_ENABLED") or "false").lower() == "true"
+    )
+
+    items = [
+        ("mode", _clean(mode) or "unknown", mode_source),
+        ("test_mode", _fmt_bool(trading.test_mode), source_of("TEST_MODE")),
+        (
+            "runtime",
+            _clean(trading.runtime_environment) or "unknown",
+            source_of("RUNTIME_ENVIRONMENT", "RUNTIME_ENV"),
+        ),
+        ("symbol", _clean(exchange.symbol) or "unknown", source_for_symbol()),
+        ("leverage", exchange.leverage, source_of("OKX_LEVERAGE")),
+        (
+            "min_confidence_open",
+            trading.min_confidence_open,
+            source_of("MIN_CONFIDENCE_OPEN"),
+        ),
+        (
+            "min_confidence_close",
+            trading.min_confidence_close,
+            source_of("MIN_CONFIDENCE_CLOSE"),
+        ),
+        (
+            "oversold_rsi_max",
+            trading.oversold_buy_rsi_max,
+            source_of("OVERSOLD_BUY_RSI_MAX"),
+        ),
+        (
+            "adaptive_buy_relief",
+            relief_value,
+            source_of("ADAPTIVE_BUY_RELIEF_ENABLED"),
+        ),
+        (
+            "post_close_cooldown_minutes",
+            trading.post_close_cooldown_minutes,
+            source_of("POST_CLOSE_COOLDOWN_MINUTES"),
+        ),
+        ("cycle_minutes", trading.cycle_minutes, source_of("CYCLE_MINUTES")),
+        (
+            "drawdown_auto_resume",
+            _fmt_bool(trading.risk_drawdown_auto_resume),
+            source_of("DRAWDOWN_AUTO_RESUME"),
+        ),
+        (
+            "drawdown_auto_resume_max_dd",
+            trading.risk_drawdown_auto_resume_max_dd,
+            source_of("DRAWDOWN_AUTO_RESUME_MAX_DD"),
+        ),
+        (
+            "drawdown_auto_resume_min_hours",
+            trading.risk_drawdown_auto_resume_min_hours,
+            source_of("DRAWDOWN_AUTO_RESUME_MIN_HOURS"),
+        ),
+    ]
+
+    body = " ".join(f"{key}={value}({src})" for key, value, src in items)
+    return f"[配置指纹] {body}"
 
 
 def build_startup_info(
