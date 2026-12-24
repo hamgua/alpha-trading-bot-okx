@@ -228,6 +228,8 @@ class MarketDataService:
             return None
         # D2: 时效判定 —— timestamp 缺失/非有限/超阈 → 拒用
         ts_raw = snap.get("timestamp")
+        if isinstance(ts_raw, bool) or not isinstance(ts_raw, (int, float, str)):
+            return "行情无有效时效字段 (timestamp), 无法判定新鲜度"
         try:
             ts_ms = float(ts_raw)
         except (TypeError, ValueError):
@@ -242,12 +244,10 @@ class MarketDataService:
             )
         # D1/D3 同口径: 价格必须为有限正值
         price = snap.get("price")
-        if (
-            not isinstance(price, (int, float))
-            or isinstance(price, bool)
-            or not math.isfinite(float(price))
-            or float(price) <= 0
-        ):
+        if not isinstance(price, (int, float)) or isinstance(price, bool):
+            return f"行情价格无效 ({price!r}), 拒用"
+        price_value = float(price)
+        if not math.isfinite(price_value) or price_value <= 0:
             return f"行情价格无效 ({price!r}), 拒用"
         # D3: K线/指标缺失 fail-closed —— technical 为空 (K线不足/计算失败)
         # 不得以 rsi=50/atr=0 等默认值冒充有效数据继续决策
@@ -257,12 +257,10 @@ class MarketDataService:
         atr = technical.get("atr_percent")
         if atr is None:
             return "ATR (atr_percent) 缺失, 不得以默认 0 波动放行高波动门禁"
-        if (
-            not isinstance(atr, (int, float))
-            or isinstance(atr, bool)
-            or not math.isfinite(float(atr))
-            or float(atr) < 0
-        ):
+        if not isinstance(atr, (int, float)) or isinstance(atr, bool):
+            return f"ATR (atr_percent) 非有限/为负 ({atr!r}), 拒用"
+        atr_value = float(atr)
+        if not math.isfinite(atr_value) or atr_value < 0:
             return f"ATR (atr_percent) 非有限/为负 ({atr!r}), 拒用"
         return None
 
