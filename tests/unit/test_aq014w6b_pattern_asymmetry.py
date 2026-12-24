@@ -1,17 +1,17 @@
-"""AQ-014 W6b 期望表"待人工确认的模式不对称" 4 项 —— 仅记录不修。
+"""AQ-014 W6b 期望表"待人工确认的模式不对称" 4 项 —— AQ-015 修复批次。
 
-按任务书要求: 写成带 aq014 标记的 xfail (非 strict, 不发绿灯、不得改成
-通过), 并配套说明文档 aq014w6b_pattern_asymmetry.md。每项断言的是
-"对称化后的理想行为"; 当前生产行为不满足 → xfail 成立即记录成功。
+AQ-015 修复状态 (2026-07): a/b/c/d 四项均已修复并翻绿为正式断言
+(对应提交带 AQ-015 项号)。
 
-a. standard 主通道无 ATR 开仓门禁 (decision_engine 有, standard bot
-   _execute_signal 主路径没有)。
-b. standard 无 0.50 绝对下限 (MIN_TRADE_CONFIDENCE_FLOOR 只约束
-   decision_engine; standard 开仓门禁可被配置到 0.50 以下)。
-c. adaptive 结构 SHORT / bearish SHORT 缺 24h 逆势门禁
-   (_short_entry_trend_block 只覆盖 missed-opportunity 与常规 SHORT
-   路径, 结构覆盖路径不查 24h)。
-d. 结构一致性 ±3.0% 与 AQ-012A (0.0%) 严格度不同 (两套逆势口径)。
+a. [已修复 AQ-015 B4⑫-a] standard 主通道 ATR 开仓门禁 —— 集成层
+   步骤 1.3 对齐 adaptive MAX_TRADE_ATR_PERCENT 禁开口径。
+b. [已修复 AQ-015 ⑫-b] standard 开仓门禁 0.50 绝对下限 ——
+   bot._effective_open_confidence_gate 返回前钳制到
+   MIN_TRADE_CONFIDENCE_FLOOR (min_confidence_open=0 关闭语义保留)。
+c. [已修复 AQ-015 B5⑫] adaptive 结构 SHORT / bearish SHORT 补
+   _short_entry_trend_block (24h 逆势门禁)。
+d. [已修复 AQ-015 B4⑫-d] 结构 24h 一致性门槛与 AQ-012A 严格度对齐
+   (取更严格一侧: STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT 默认 0.0)。
 """
 
 from dataclasses import dataclass, field
@@ -22,7 +22,10 @@ import pytest
 
 from alpha_trading_bot.ai.market_structure import MarketStructureAnalyzer
 from alpha_trading_bot.config.models import TradingConfig
-from alpha_trading_bot.config.thresholds import ADAPTIVE_FLIP_MAX_DAILY_DECLINE
+from alpha_trading_bot.config.thresholds import (
+    ADAPTIVE_FLIP_MAX_DAILY_DECLINE,
+    STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT,
+)
 from alpha_trading_bot.core.bot import TradingBot
 from alpha_trading_bot.core.decision_engine import DecisionEngine
 
@@ -32,21 +35,22 @@ from datetime import datetime
 
 
 # ======================================================================
-# a. standard 主通道无 ATR 开仓门禁
+# a. standard 主通道 ATR 开仓门禁 (AQ-015 B4⑫-a 已修复, 翻绿)
 # ======================================================================
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-014 W6b 模式不对称 (a): standard 主通道无 ATR 开仓门禁 —— "
-        "ATR>0.55% 时 decision_engine (adaptive 侧) 禁开, 但 standard bot "
-        "的 _execute_signal 主路径不检查 ATR。按现状记录, 待人工确认。"
-    )
-)
 async def test_asymmetry_a_standard_should_honor_atr_open_gate() -> None:
-    """理想: ATR>0.55% 时 standard 主通道 BUY 也应禁开 (与 adaptive 对齐)。"""
+    """对称化后: ATR>0.55% 时 standard 主通道 BUY 禁开 (与 adaptive 对齐)。
+
+    AQ-015 B4⑫-a: 门禁落在集成层 (integrator 步骤 1.3, AIClient 共享
+    路径, 阈值同源 MAX_TRADE_ATR_PERCENT)。原 xfail 登记的不对称现状
+    已修复; 驱动方式改为 IntegratingScriptedAIClient (脚本信号 + 真实
+    集成器, 与真实 AIClient.get_signal 同口径), 否则周期级考察不到
+    集成层门禁。
+    """
+    from tests.harness.runner import IntegratingScriptedAIClient
+
     market = SyntheticMarket(
         phases=[("up", 124)],
         base_price=60000.0,
@@ -54,29 +58,34 @@ async def test_asymmetry_a_standard_should_honor_atr_open_gate() -> None:
         base_time=datetime(2026, 1, 1),
     )
     runner = ScenarioRunner(
-        market, ai_script=[{"signal": "BUY", "confidence": 0.9}]
+        market,
+        ai_client=IntegratingScriptedAIClient(
+            [{"signal": "BUY", "confidence": 0.9}]
+        ),
     )
     result = await runner.run(1)
     assert result.cycles[0].action != "open_long", (
-        "理想行为: ATR>0.55% 主通道禁开; 当前实际开仓 = 不对称 (a) 现状"
+        "对称化后: ATR>0.55% 主通道禁开 (AQ-015 B4⑫-a)"
+    )
+    assert result.logs_with("ATR 开仓门禁"), (
+        "应命中集成层 ATR 开仓门禁 (归因日志)"
     )
 
 
 # ======================================================================
-# b. standard 无 0.50 绝对下限
+# b. standard 开仓门禁 0.50 绝对下限 (AQ-015 ⑫-b 已修复, 翻绿)
 # ======================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-014 W6b 模式不对称 (b): standard 无 0.50 绝对下限 —— "
-        "MIN_TRADE_CONFIDENCE_FLOOR 只约束 decision_engine (adaptive 侧), "
-        "standard 开仓门禁可被配置到 0.50 以下。按现状记录, 待人工确认。"
-    )
-)
 def test_asymmetry_b_standard_gate_has_no_absolute_floor() -> None:
-    """理想: standard 开仓门禁不得低于 adaptive 侧绝对下限 0.50。"""
+    """对称化后: standard 开仓门禁不得低于 adaptive 侧绝对下限 0.50。
+
+    AQ-015 ⑫-b: bot._effective_open_confidence_gate 返回前钳制到
+    MIN_TRADE_CONFIDENCE_FLOOR=0.50 (与 decision_engine._confidence_gate
+    同源); min_confidence_open=0 的关闭语义保留 (0 不钳制)。
+    """
+    from alpha_trading_bot.config.thresholds import MIN_TRADE_CONFIDENCE_FLOOR
+
     config = MagicMock()
     trading = TradingConfig()
     object.__setattr__(trading, "min_confidence_open", 0.30)  # 模拟 env 下调
@@ -85,9 +94,15 @@ def test_asymmetry_b_standard_gate_has_no_absolute_floor() -> None:
     bot.config = config
     gate = bot._effective_open_confidence_gate(0.0)
     assert gate >= 0.50, (
-        f"standard 门禁 {gate} 无 0.50 绝对下限 (adaptive 侧有 "
-        "MIN_TRADE_CONFIDENCE_FLOOR), 不对称 (b) 现状"
+        f"standard 门禁 {gate} 应钳制到绝对下限 "
+        f"MIN_TRADE_CONFIDENCE_FLOOR={MIN_TRADE_CONFIDENCE_FLOOR} (AQ-015 ⑫-b)"
     )
+    # 强化断言: env 下调 0.30 被精确钳制到下限 (而非仅仅不低于)
+    assert gate == pytest.approx(MIN_TRADE_CONFIDENCE_FLOOR)
+    # 关闭语义保留: min_confidence_open=0 时原样返回 0, 不钳制
+    object.__setattr__(trading, "min_confidence_open", 0.0)
+    assert bot._effective_open_confidence_gate(0.0) == 0.0
+    assert bot._effective_open_confidence_gate(9.0) == 0.0
 
 
 # ======================================================================
@@ -103,18 +118,17 @@ class _SelectedStub:
     reasons: List[str] = field(default_factory=list)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-014 W6b 模式不对称 (c): 结构 SHORT / bearish SHORT 覆盖路径 "
-        "不查 _short_entry_trend_block (24h 逆势门禁), 24h 大涨日仍可开空。"
-        "按现状记录, 待人工确认。"
-    )
-)
 def test_asymmetry_c_structural_short_lacks_24h_gate() -> None:
-    """理想: 24h 大涨日 (+4% > 逆势门禁 1.5%) 结构 SHORT 也应被拦截。"""
+    """对称化后: 24h 大涨日 (+4% > 逆势门禁 1.5%) 结构 SHORT 被拦截。
+
+    AQ-015 B5⑫: 结构 SHORT / bearish SHORT 覆盖分支补挂
+    _short_entry_trend_block (与其余做空分支对齐)。
+    """
     config = MagicMock()
     config.trading.allow_short_selling = True
+    # AQ-015 B5⑫: MagicMock 配置缺省属性非数值会使门禁 fail-open;
+    # 显式置为 TradingConfig 默认值 1.5 (与生产一致)。
+    config.trading.short_entry_max_daily_change = 1.5
     config.ai.fusion_threshold = 0.5
     engine = DecisionEngine(config)
     md: Dict[str, Any] = {
@@ -136,43 +150,53 @@ def test_asymmetry_c_structural_short_lacks_24h_gate() -> None:
     }
     decision = engine.make_decision("HOLD", _SelectedStub(), md)
     assert decision.get("action") != "sell", (
-        "理想行为: 24h +4% 大涨日结构 SHORT 应被逆势门禁拦截; "
-        "当前实际放行 = 不对称 (c) 现状"
+        "对称化后: 24h +4% 大涨日结构 SHORT 应被逆势门禁拦截 "
+        "(AQ-015 B5⑫)"
     )
 
 
 # ======================================================================
-# d. 结构一致性 ±3.0% 与 AQ-012A 严格度不同
+# d. 结构一致性门槛与 AQ-012A 严格度对齐 (AQ-015 B4⑫-d 已修复, 翻绿)
 # ======================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-014 W6b 模式不对称 (d): 结构一致性 ±3.0% 与 AQ-012A 0.0% "
-        "两套逆势口径严格度不同。按现状记录, 待人工确认。"
-    )
-)
-def test_asymmetry_d_consistency_thresholds_aligned() -> None:
-    """理想: 市场结构 24h 一致性门槛 (±3.0%) 与 AQ-012A 翻转门禁
-    (默认 0.0%) 采用同一严格度。当前两套口径不同 → 记录。"""
-    analyzer_config_thresholds = {
-        # MarketStructureAnalyzer.analyze 内联门槛 (market_structure.py
-        # L591-592): long 需 change > -3.0, short 需 change < +3.0
-        "structure_consistency_pct": 3.0,
-    }
+@pytest.mark.asyncio
+async def test_asymmetry_d_consistency_thresholds_aligned() -> None:
+    """对称化后: 市场结构 24h 一致性门槛与 AQ-012A 翻转门禁采用同一
+    严格度 (更严格一侧, 与 AQ-012A 一致, 任务书指定)。
+
+    AQ-015 B4⑫-d: 原内联 ±3.0% 改为 STRUCTURE_CONSISTENCY_MAX_CHANGE_
+    PCT (默认 0.0, env 可覆盖), 与 ADAPTIVE_FLIP_MAX_DAILY_DECLINE
+    默认值同源对齐。
+    """
     aq012a_threshold = abs(ADAPTIVE_FLIP_MAX_DAILY_DECLINE)  # 默认 0.0
-    assert analyzer_config_thresholds["structure_consistency_pct"] == pytest.approx(
+    assert abs(STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT) == pytest.approx(
         aq012a_threshold
     ), (
-        f"结构一致性 ±{analyzer_config_thresholds['structure_consistency_pct']}% "
-        f"vs AQ-012A {aq012a_threshold}% —— 严格度不同, 不对称 (d) 现状"
+        f"结构一致性 ±{STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT}% vs AQ-012A "
+        f"{aq012a_threshold}% —— 严格度应一致 (AQ-015 B4⑫-d)"
+    )
+    # 行为对齐验证: 24h 负涨跌日 long 建议降级 none (原 ±3.0% 口径下
+    # -2% 不降级, 对齐后任何负值降级, 与 AQ-012A 拦截口径一致)
+    analyzer = MarketStructureAnalyzer()
+    direction, factor, note = analyzer._generate_trading_advice(
+        structure="bullish",
+        rr_ratio=4.0,
+        is_breakout=False,
+        is_breakdown=False,
+        atr_percent=0.5,
+        htf_structure="unknown",
+        change_percent=-2.0,
+    )
+    assert direction == "none" and factor == 0.0 and note, (
+        "24h -2% 下跌日 bullish 结构 long 建议应降级 none (对齐 AQ-012A)"
     )
 
 
 def test_asymmetry_d_documented_in_source() -> None:
-    """现状锚定: 结构分析器确实使用 ±3.0% 内联门槛 (防止将来误改后
-    本记录失真)。"""
+    """现状锚定 (AQ-015 B4⑫-d 后): 结构分析器使用与 AQ-012A 对齐的
+    STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT 门槛 (防止将来误改后本记录
+    失真)。"""
     import inspect
 
     from alpha_trading_bot.ai import market_structure as ms_module
@@ -180,5 +204,4 @@ def test_asymmetry_d_documented_in_source() -> None:
     source = inspect.getsource(
         ms_module.MarketStructureAnalyzer._generate_trading_advice
     )
-    assert "change_percent <= -3.0" in source
-    assert "change_percent >= 3.0" in source
+    assert "STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT" in source

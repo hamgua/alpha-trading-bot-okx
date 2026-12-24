@@ -202,24 +202,27 @@ def test_m1_flip_extreme_oversold_rsi10_exempted() -> None:
     assert result.final_signal == "BUY"
 
 
-# ---- M1 standard 主通道 bearish 缺口 (按现状记录, xfail) ----
+# ---- M1 standard 主通道 bearish 缺口 (AQ-015 B4④ 已修复, 翻绿) ----
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-014 W6b 观察项: standard 主通道 AI 原生 BUY 不经过 "
-        "decision_engine 的 bearish/趋势门禁 (R9 修复只覆盖 adaptive 侧), "
-        "24h 单边下跌日 AI BUY 0.9 仍直接开多。按现状记录, 待人工确认。"
-    )
-)
 async def test_m1_standard_path_should_block_buy_in_downtrend() -> None:
-    """理想行为 (期望表 结构方向语义): 单边下跌市 AI 原生 BUY 不应开多。"""
+    """对称化后: 单边下跌市 AI 原生 BUY 不开多 (AQ-015 B4④)。
+
+    驱动方式改为 IntegratingScriptedAIClient (脚本信号 + 真实集成器,
+    与真实 AIClient.get_signal 同口径): B4④ 门禁落在集成层
+    (integrator 步骤 1.2), 原 ScriptedAIClient 绕过集成层考察不到。
+    组件级 + 周期级归因断言见
+    tests/unit/test_aq015b4b5_native_buy_trend_gate.py。
+    """
+    from tests.harness.runner import IntegratingScriptedAIClient
+
     market = _market([("down", 124)])
     runner = ScenarioRunner(
         market,
-        ai_script=[{"signal": "BUY", "confidence": 0.9}],
+        ai_client=IntegratingScriptedAIClient(
+            [{"signal": "BUY", "confidence": 0.9}]
+        ),
     )
     result = await runner.run(1)
     assert result.cycles[0].action != "open_long", (

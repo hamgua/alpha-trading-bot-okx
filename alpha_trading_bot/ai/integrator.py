@@ -29,6 +29,9 @@ from alpha_trading_bot.config.thresholds import (
     EXTREME_OVERSOLD_RSI_MAX,
     ADAPTIVE_FLIP_TREND_ALIGNMENT_ENABLED,
     ADAPTIVE_FLIP_MAX_DAILY_DECLINE,
+    STANDARD_NATIVE_BUY_TREND_GATE_ENABLED,
+    STANDARD_OPEN_ATR_GATE_ENABLED,
+    MAX_TRADE_ATR_PERCENT,
     SIGNAL_DISCOUNT_FLOOR,
     TECHNICAL_FLIP_CONFIDENCE_CAP,
 )
@@ -171,19 +174,15 @@ class AISignalIntegrator:
         # RiskRewardCalculator - 风险收益比计算器
         self.risk_reward_calculator = RiskRewardCalculator()
 
-    def _flip_trend_alignment_block(
+    def _trend_alignment_block(
         self,
         market_data: Dict[str, Any],
         structure_result: Optional[MarketStructureResult],
+        action: str,
     ) -> Optional[str]:
-        """AQ-012A: 技术翻转 (HOLD→BUY) 的趋势对齐门禁。
+        """AQ-012A / AQ-015 B4④: 趋势对齐门禁共享判据。
 
-        2026-12-21 19:33 事故: 24h -3.24% 下跌日, trend_confirmation 以
-        2/3 条件通过 (失败项恰为 trend_up) 翻转出 BUY, 结构侧已降级方向
-        为 none 仍全仓开多亏损。设计参照 short_entry_max_daily_change
-        逆势门禁 (默认值 + 可调阈值 + 可关闭)。
-
-        拦截条件 (任一命中 → 返回拦截原因, 禁止翻转为 BUY):
+        拦截条件 (任一命中 → 返回拦截原因):
         1. 24h 涨跌 < -ADAPTIVE_FLIP_MAX_DAILY_DECLINE (默认 0.0 →
            任何负涨跌拦截; change_percent 缺失/为 0 视为未知, 不拦截)
         2. 市场结构方向为 short (与开多直接冲突)
@@ -195,9 +194,12 @@ class AISignalIntegrator:
                 与 AI prompt 内嵌值 (prompt_builder change_24h_pct)、结构分析
                 24h 一致性门槛、bot 逆势门禁读同一字段, 无判定分裂。
             structure_result: 本周期市场结构分析结果 (步骤 0.8), 可为 None
+            action: 拦截动作措辞 (AQ-012A 为 "禁止技术翻转为 BUY ...",
+                AQ-015 B4④ 为 "禁止 AI 原生 BUY 开多 ..."), 两路径判据
+                完全一致, 仅措辞区分拦截对象。
 
         Returns:
-            Optional[str]: 拦截原因; None 表示趋势对齐、允许翻转。
+            Optional[str]: 拦截原因; None 表示趋势对齐、允许开多。
             数据缺失/异常时 fail-open (返回 None 并告警), 与本集成器
             其余阶段的容错思路一致。
         """
@@ -213,7 +215,7 @@ class AISignalIntegrator:
             ):
                 return (
                     f"24h 涨跌 {change_percent:+.2f}% 与开多方向冲突, "
-                    f"禁止技术翻转为 BUY (趋势对齐门禁 AQ-012A)"
+                    f"{action}"
                 )
 
             # 子门禁 2/3: 市场结构方向冲突 (结构分析已在步骤 0.8 完成)
@@ -223,18 +225,57 @@ class AISignalIntegrator:
                 if direction == "short":
                     return (
                         "市场结构建议做空方向, 与开多冲突, "
-                        "禁止技术翻转为 BUY (趋势对齐门禁 AQ-012A)"
+                        f"{action}"
                         + (f": {note}" if note else "")
                     )
                 if direction == "none" and note:
                     return (
                         f"市场结构方向因冲突降级为 none ({note}), "
-                        f"禁止技术翻转为 BUY (趋势对齐门禁 AQ-012A)"
+                        f"{action}"
                     )
             return None
         except Exception as e:
-            logger.warning(f"[趋势对齐门禁] 检查异常, 放行翻转: {e}")
+            logger.warning(f"[趋势对齐门禁] 检查异常, 放行: {e}")
             return None
+
+    def _flip_trend_alignment_block(
+        self,
+        market_data: Dict[str, Any],
+        structure_result: Optional[MarketStructureResult],
+    ) -> Optional[str]:
+        """AQ-012A: 技术翻转 (HOLD→BUY) 的趋势对齐门禁。
+
+        2026-12-21 19:33 事故: 24h -3.24% 下跌日, trend_confirmation 以
+        2/3 条件通过 (失败项恰为 trend_up) 翻转出 BUY, 结构侧已降级方向
+        为 none 仍全仓开多亏损。设计参照 short_entry_max_daily_change
+        逆势门禁 (默认值 + 可调阈值 + 可关闭)。
+
+        判据与措辞见 _trend_alignment_block (AQ-015 B4④ 与 AI 原生 BUY
+        共用同一判据, 仅拦截动作措辞不同)。
+        """
+        return self._trend_alignment_block(
+            market_data,
+            structure_result,
+            "禁止技术翻转为 BUY (趋势对齐门禁 AQ-012A)",
+        )
+
+    def _native_buy_trend_alignment_block(
+        self,
+        market_data: Dict[str, Any],
+        structure_result: Optional[MarketStructureResult],
+    ) -> Optional[str]:
+        """AQ-015 B4④: AI 原生 BUY 的趋势对齐门禁 (AQ-012A 对称补全)。
+
+        W6b 周期级实跑缺陷: 24h 单边下跌日 (结构 bearish 语境) AI 原生
+        BUY 不经任何趋势/bearish 门禁直接开多; AQ-012A 只拦技术翻转。
+        判据与 AQ-012A 完全一致 (见 _trend_alignment_block), 命中即
+        由调用方降级 BUY→HOLD 并记录 adjustment。
+        """
+        return self._trend_alignment_block(
+            market_data,
+            structure_result,
+            "禁止 AI 原生 BUY 开多 (趋势对齐门禁 AQ-015 B4④)",
+        )
 
     def process(
         self,
@@ -795,6 +836,114 @@ class AISignalIntegrator:
                 logger.warning(
                     f"AdaptiveBuyCondition处理失败: {e}, 位置: {traceback.format_exc(limit=3)}"
                 )
+
+        # ===== 1.15. 持仓语境判定 (AQ-015 风审 P2-1) =====
+        # 步骤 1.2/1.3 门禁只约束 "新开仓", 不拦平仓/同向持有语义:
+        # bot prompt 持仓语义下, 有持仓时方向性信号永不会新开仓
+        # (空仓+BUY=平空 bot.py 平仓分支、多仓+SELL/SHORT=平多、
+        # 同向=继续持有/更新止损), 若把平仓语义信号降级 HOLD 会错过
+        # 保护性离场/止盈。持仓口径兼容两条管线: standard bot 写
+        # market_data["position"] (持仓时非空 dict, 空仓时 {}),
+        # adaptive 写 market_data["has_position"] (bool)。
+        has_open_position = bool(market_data.get("position")) or bool(
+            market_data.get("has_position")
+        )
+
+        # ===== 1.2. AI 原生 BUY 趋势对齐门禁 (AQ-015 B4④) =====
+        # W6b 周期级实跑缺陷: 24h 单边下跌日 (结构 bearish 语境),
+        # standard 主通道 AI 原生 BUY 不经任何趋势/bearish 门禁直接开多;
+        # AQ-012A 只拦技术翻转 (HOLD→BUY), 不拦 AI 原生 BUY。本门禁与
+        # AQ-012A 同判据 (24h 负涨跌 / 结构 short / 结构冲突降级 none,
+        # 阈值共用 ADAPTIVE_FLIP_MAX_DAILY_DECLINE), 命中即降级 BUY→HOLD
+        # 并记录 adjustment。只拦 "AI 原生" BUY (technically_flipped 的
+        # 翻转 BUY 已由 AQ-012A 在翻转段拦截, 不重复拦截)。
+        # 极端超卖豁免与 AQ-012A 同口径 (RSI(1h) ≤ EXTREME_OVERSOLD_RSI_MAX
+        # 且 oversold_rebound 拄底通道, 自带 1h 动量守卫/每日上限/半仓兑底)。
+        # 与 R9 (decision_engine adaptive bearish/强下跌门禁) 的语义分工:
+        # 本门禁在 AI 信号层 (standard/adaptive 共用 AIClient 路径),
+        # R9 在 adaptive 决策层; 命中本门禁的信号已降为 HOLD, 不再进入
+        # R9 的做多拦截分支, 无双重拦截语义混淆。
+        # AQ-015 风审 P2-1: 有持仓时跳过 (只拦新开仓, 平空 BUY 等
+        # 平仓语义信号不降级, 见步骤 1.15)。
+        if (
+            original_signal == "BUY"
+            and not technically_flipped
+            and not has_open_position
+            and STANDARD_NATIVE_BUY_TREND_GATE_ENABLED
+        ):
+            native_block_reason = self._native_buy_trend_alignment_block(
+                market_data, structure_result
+            )
+            if native_block_reason and not (
+                extreme_oversold
+                and result.buy_condition_result is not None
+                and result.buy_condition_result.mode == "oversold_rebound"
+            ):
+                logger.warning(f"[AI信号集成] {native_block_reason} → BUY降级HOLD")
+                result.adjustments_made.append(
+                    f"AI原生BUY趋势对齐门禁: BUY→HOLD ({native_block_reason})"
+                )
+                original_signal = "HOLD"
+
+        # ===== 1.3. ATR 开仓门禁 (AQ-015 B4⑫-a) =====
+        # W6b 模式不对称 (a): adaptive 侧 decision_engine 在 atr_percent >
+        # MAX_TRADE_ATR_PERCENT 时禁开 (BUY/SHORT 全路径), standard 主通道
+        # (bot._execute_signal) 不查 ATR。bot.py 不在本任务允许改动范围,
+        # 门禁落在集成层 (AIClient 共享路径) 对齐 adaptive 口径: 高波动时
+        # AI 原生 BUY/SHORT 降级 HOLD。阈值与 adaptive 侧同源 (固定常量
+        # MAX_TRADE_ATR_PERCENT); STANDARD_OPEN_ATR_GATE_ENABLED=false
+        # 可关 (默认启用)。
+        # 两类豁免 (不改动既有已审定语义, 避免双重拦截):
+        # - technically_flipped: 技术翻转 BUY 归 AQ-012A 翻转门禁管
+        #   (其事故语境本身即高波动 ATR 0.92%, 若此处再拦会改变
+        #   AQ-012A 已固定的翻转语义);
+        # - oversold_rebound 拄底通道: 与 AQ-012A 极端超卖豁免/R/R 过滤
+        #   豁免同思路 (执行层仍有 1h 动量守卫/每日上限/半仓兑底,
+        #   见 2026-11-24 底部捕获系列修复)。
+        # AQ-015 风审 P2-2 备案 (有意保留的口径差异, 非缺陷):
+        #   本豁免只看 mode==oversold_rebound, 不要求 RSI≤
+        #   EXTREME_OVERSOLD_RSI_MAX(10), 宽于 ④/AQ-012A 的
+        #   extreme_oversold 同口径。理由: 超卖拄底通道 (oversold_rebound)
+        #   在 2026-11-24 底部捕获系列修复中已被审定为 RSI 21.4/16.2 等
+        #   非极端超卖语境下仍可通行 (自带 oversold_buy_position_factor
+        #   半仓 + 1h 动量守卫 + 每日上限 + ATR 止损兜底); 若此处收紧到
+        #   RSI≤10 会同口径化地回退该已审定语义 (既有测试语境 RSI
+        #   21.4/16.2/5.9 会被重新拦截)。④ (B4④ 趋势门禁) 的豁免面向
+        #   "下跌日逆势开多" 风险, 与 AQ-012A 翻转豁免严格同口径;
+        #   ⑫-a 面向 "高波动开仓" 风险, 豁免对象是拄底通道本身。
+        #   锚定测试: test_aq015b4b5_native_buy_trend_gate.py::
+        #   TestAtrGateOversoldDipExemption。
+        # AQ-015 风审 P2-1: 有持仓时跳过 (只拦新开仓, 多单+SHORT 平多
+        # 等平仓语义信号不降级, 见步骤 1.15)。
+        if (
+            original_signal in ("BUY", "SHORT")
+            and not technically_flipped
+            and not has_open_position
+            and STANDARD_OPEN_ATR_GATE_ENABLED
+        ):
+            try:
+                _atr_pct = float(
+                    (market_data.get("technical") or {}).get("atr_percent", 0) or 0
+                )
+            except (TypeError, ValueError):
+                _atr_pct = 0.0
+            _oversold_dip_exempt = (
+                result.buy_condition_result is not None
+                and result.buy_condition_result.mode == "oversold_rebound"
+            )
+            if _atr_pct > MAX_TRADE_ATR_PERCENT and not _oversold_dip_exempt:
+                _direction_word = "做多" if original_signal == "BUY" else "做空"
+                _atr_reason = (
+                    f"高波动市场禁止{_direction_word}: "
+                    f"ATR={_atr_pct * 100:.2f}% > "
+                    f"{MAX_TRADE_ATR_PERCENT * 100:.2f}% "
+                    f"(ATR 开仓门禁 AQ-015 B4⑫-a)"
+                )
+                logger.warning(f"[AI信号集成] {_atr_reason} → 降级HOLD")
+                result.adjustments_made.append(
+                    f"{original_signal}→HOLD {_atr_reason}"
+                )
+                original_signal = "HOLD"
 
         # 1.5. 风险收益比过滤（结构分析已提前至步骤 0.8, AQ-012A）
         try:

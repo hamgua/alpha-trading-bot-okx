@@ -948,6 +948,38 @@ ADAPTIVE_FLIP_MAX_DAILY_DECLINE = float(
     os.getenv("ADAPTIVE_FLIP_MAX_DAILY_DECLINE", "0.0")
 )
 
+# AQ-015 B4⑫-d: 市场结构 24h/4h 一致性门槛与 AQ-012A 严格度对齐。
+# 不对称现状 (W6b 登记 d): MarketStructureAnalyzer 内联 ±3.0% 门槛
+# (long 建议需 24h > -3.0%, short 需 < +3.0%), 而 AQ-012A 翻转门禁
+# 默认 0.0% (任何负 24h 涨跌即拦) —— 两套逆势口径严格度不同,
+# 语义边界不一致 (例: 24h -2% 时结构 long 建议保留而翻转 BUY 被禁)。
+# 对齐方向: 取更严格一侧 (与 AQ-012A 一致, 任务书指定): 默认 0.0 =
+# long 建议遇任何负 24h 涨跌 / short 建议遇任何正 24h 涨跌即降级
+# none (change_percent 缺失/为 0 视为未知, 门槛不启用, 零回归口径
+# 与原 ±3.0 实现一致)。
+# 引用方: ai/market_structure.py _generate_trading_advice (24h/4h 一致性门槛)
+# 默认 0.0 与 ADAPTIVE_FLIP_MAX_DAILY_DECLINE (AQ-012A) 默认值同源对齐;
+# env 可单独调整 (两套门禁各自可运维, 默认严格度一致)。
+STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT = float(
+    os.getenv("STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT", "0.0")
+)
+
+# AQ-015 B4④: AI 原生 BUY 趋势对齐门禁 (AQ-012A 的对称补全)。
+# W6b 周期级实跑缺陷: 24h 单边下跌日 (结构 bearish 语境), standard
+# 主通道 AI 原生 BUY 不经任何趋势/bearish 门禁直接开多; AQ-012A 只拦
+# 技术翻转 (HOLD→BUY), 不拦 AI 原生 BUY。设计完全参照 AQ-012A:
+# 同判据 (24h 涨跌 < -ADAPTIVE_FLIP_MAX_DAILY_DECLINE, 默认任何负值;
+# 市场结构方向 short / 因冲突降级 none)、同极端超卖豁免口径、
+# 默认启用 + env 可关。命中即降级 BUY→HOLD 并记录 adjustment。
+# 与 R9 (decision_engine adaptive bearish/强下跌门禁) 的语义分工:
+# 本门禁在 AI 信号层 (integrator, standard/adaptive 共用 AIClient 路径),
+# R9 在 adaptive 决策层结构/趋势维度; 命中本门禁的信号已降为 HOLD,
+# 不再进入 R9 的做多拦截分支, 无双重拦截语义混淆。
+# 引用方: ai/integrator.py 步骤 1.2 (AI 原生 BUY 趋势对齐门禁)
+STANDARD_NATIVE_BUY_TREND_GATE_ENABLED = (
+    os.getenv("STANDARD_NATIVE_BUY_TREND_GATE_ENABLED", "true").lower() == "true"
+)
+
 # 技术翻转信号置信度上限（默认 0.65）
 # 2026-11-24 13:43 回放: AI 原始 HOLD 55%, 技术翻转 BUY 后经
 # high_price_buy_optimizer 固定 "+15% 严重超卖" 规则加成 → 61.8%,
@@ -979,6 +1011,19 @@ SIGNAL_DISCOUNT_FLOOR = 0.70
 # 引用方:
 #   - core/decision_engine.py: _make_buy_decision / _make_short_decision
 MAX_TRADE_ATR_PERCENT = 0.0055
+
+# AQ-015 B4⑫-a: ATR 开仓门禁的集成层开关 (W6b 模式不对称 a 的修复)。
+# 不对称现状: adaptive 侧 decision_engine 在 atr_percent > MAX_TRADE_ATR_
+# PERCENT 时禁开 (BUY/SHORT 全路径), standard 主通道 (bot._execute_signal)
+# 只查置信度门禁不查 ATR。bot.py 不在本任务允许改动范围, 门禁落在集成层
+# (ai/integrator.py 步骤 1.3, AIClient 共享路径) 对齐 adaptive 口径:
+# atr_percent > MAX_TRADE_ATR_PERCENT 时 BUY/SHORT 降级 HOLD。
+# 设计参照 AQ-012A 范式: 默认启用 + env 可关 (阈值本体复用固定常量
+# MAX_TRADE_ATR_PERCENT, 与 adaptive 侧同源, 不另设可调阈值)。
+# 引用方: ai/integrator.py 步骤 1.3 (ATR 开仓门禁)
+STANDARD_OPEN_ATR_GATE_ENABLED = (
+    os.getenv("STANDARD_OPEN_ATR_GATE_ENABLED", "true").lower() == "true"
+)
 
 # BUY 路径强下跌趋势门禁的最小趋势强度（默认 0.40）
 # dream 2026-09-17-volatility-scenario-matrix / R9: _make_buy_decision 的

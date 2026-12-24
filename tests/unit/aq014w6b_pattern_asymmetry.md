@@ -1,9 +1,14 @@
-# AQ-014 W6b 期望表"待人工确认的模式不对称"记录 (仅记录不修)
+# AQ-014 W6b 期望表"待人工确认的模式不对称"记录 —— AQ-015 已全部处置
 
-> 状态: **按现状记录，待人工确认**。以下 4 项均不得在未经人工确认前
-> "修成通过"；对应测试 `tests/unit/test_aq014w6b_pattern_asymmetry.py`
-> 以非 strict xfail 标记（xfail 成立 = 不对称现状被固定登记；若未来
-> 有人对称化了行为，测试会 xpass 提醒更新本记录，但不会红）。
+> 状态: **AQ-015 修复批次已全部完成**。a/b/c/d 四项均已按授权修复
+> 并把对应 xfail 翻绿为正式断言（提交号见各提交信息，均带 AQ-015
+> 项号）：a → AQ-015 B4⑫-a（集成层 ATR 开仓门禁）、
+> b → AQ-015 ⑫-b（bot._effective_open_confidence_gate 返回前钳制到
+> MIN_TRADE_CONFIDENCE_FLOOR=0.50，保留 min_confidence_open=0 关闭
+> 语义；总控授权后经 B2/B3 串行窗口落地）、c → AQ-015 B5⑫（结构
+> SHORT 补 24h 逆势门禁）、d → AQ-015 B4⑫-d（结构一致性门槛对齐
+> AQ-012A，取更严格一侧 0.0）。
+> 以下各项"现状"描述保留为历史记录（基线 main 0698e9c）。
 
 基线: main 0698e9c (v4.1.0)。
 

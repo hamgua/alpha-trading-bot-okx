@@ -152,6 +152,44 @@ class ScriptedAIClient:
         return {}
 
 
+class IntegratingScriptedAIClient(ScriptedAIClient):
+    """ScriptedAIClient + 真实 AISignalIntegrator (AQ-015 B4④ 周期级测试用)。
+
+    背景: ScriptedAIClient 直接返回脚本信号, 绕过了真实 AIClient.get_signal
+    内部的集成器安全层; 需要考察集成层门禁 (趋势对齐/ATR 等) 在周期级
+    的效果时, 用本替身补齐与真实 AIClient 相同的下游语义:
+    integrator.process → 写回 final_confidence / ai_final_confidence /
+    is_high_risk / is_low_opportunity / price_level → 返回集成终态信号。
+    缓存关闭 (周期级考察不引入缓存变量)。
+    """
+
+    def __init__(
+        self,
+        script: Optional[Union[Sequence[ScriptItem], Callable]] = None,
+        default_last: AIScriptStep = AIScriptStep("HOLD", 0.5),
+    ) -> None:
+        super().__init__(script, default_last)
+        from alpha_trading_bot.ai.integrator import AISignalIntegrator
+
+        self.integrator = AISignalIntegrator()
+
+    async def get_signal(self, market_data: Dict[str, Any]) -> str:
+        signal = await super().get_signal(market_data)
+        confidence = float(market_data.get("final_confidence", 0.5))
+        result = self.integrator.process(
+            market_data=market_data,
+            original_signal=signal,
+            original_confidence=confidence,
+        )
+        # 与真实 AIClient.get_signal 相同的 market_data 写入口径
+        market_data["ai_final_confidence"] = result.final_confidence
+        market_data["final_confidence"] = result.final_confidence
+        market_data["is_high_risk"] = result.is_high_risk
+        market_data["is_low_opportunity"] = result.is_low_opportunity
+        market_data["price_level"] = result.price_level
+        return result.final_signal
+
+
 def _coerce_step(item: ScriptItem) -> AIScriptStep:
     if isinstance(item, AIScriptStep):
         return item
@@ -256,6 +294,8 @@ class ScenarioRunner:
             配合 FailureInjector 精确定位运行期产生的订单 ID 等)。
         state_dir: 持久化目录 (缺省沿用 TRADING_STATE_DIR 环境变量)。
         clock_start: 虚拟时钟起点 (缺省与 market.base_time 对齐)。
+        ai_client: 可选预构造 AI 替身 (AQ-015: 需要集成器安全层的周期级
+            测试传 IntegratingScriptedAIClient; 缺省用 ScriptedAIClient)。
     """
 
     def __init__(
@@ -270,9 +310,10 @@ class ScenarioRunner:
         exchange: Optional[FakeExchange] = None,
         state_dir: Optional[Path] = None,
         clock_start: Optional[datetime] = None,
+        ai_client: Optional[ScriptedAIClient] = None,
     ) -> None:
         self.market = market
-        self.ai = ScriptedAIClient(ai_script)
+        self.ai = ai_client if ai_client is not None else ScriptedAIClient(ai_script)
         self.config = config or build_harness_config()
         self.balance = balance
         self.injector = injector

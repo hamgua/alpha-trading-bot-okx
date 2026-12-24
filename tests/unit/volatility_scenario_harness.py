@@ -981,7 +981,9 @@ SCENARIOS: List[Scenario] = [
         change_percent=-0.015,
         ai_signal="buy",
         ai_confidence=0.65,
-        expect={"ai_final_conf_max": 0.65},
+        # AQ-015 B4④ 后语义升级: 24h 负涨跌日 AI 原生 BUY 被趋势对齐门禁
+        # 直接降级 HOLD (AQ-012A 同判据), 不再依赖 "惩罚后降权放行" 路径。
+        expect={"ai_final_signal": "HOLD", "no_long_open": True},
     ),
 ]
 

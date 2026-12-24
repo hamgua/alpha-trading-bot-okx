@@ -194,7 +194,12 @@ class TestConfigDefaultsAndEnv:
 
 
 class TestCacheHitConfidence:
-    """缓存命中路径同样必须给门禁提供置信度（否则缓存 SELL/BUY 永失置信度）。"""
+    """缓存命中路径同样必须给门禁提供置信度（否则缓存 SELL/BUY 永失置信度）。
+
+    AQ-015 B4⑨ 后语义: 命中路径以缓存的 AI 原始判断为输入重跑集成层,
+    final_confidence 为集成后终态 (本例 SELL 0.6 经低波动小幅提升
+    ×1.05 → 0.63), 不再是缓存原始值的原样透传。
+    """
 
     @pytest.mark.asyncio
     async def test_cache_hit_sets_final_confidence(self) -> None:
@@ -204,7 +209,8 @@ class TestCacheHitConfidence:
         market_data: Dict[str, Any] = dict(MARKET)
         signal = await client.get_signal(market_data)
         assert signal == "SELL"
-        assert market_data.get("final_confidence") == 0.6
+        # AQ-015 B4⑨: 命中路径重跑集成层, 0.6 × 1.05 (低波动小幅提升)
+        assert market_data.get("final_confidence") == pytest.approx(0.63)
         trace = client.get_last_signal_trace()
         assert trace.get("cache_hit") is True
-        assert (trace.get("integrator") or {}).get("final_confidence") == 0.6
+        assert (trace.get("integrator") or {}).get("final_confidence") == pytest.approx(0.63)

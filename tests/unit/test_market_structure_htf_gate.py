@@ -52,10 +52,22 @@ def test_long_direction_blocked_when_24h_declining() -> None:
 
 
 def test_long_direction_allowed_when_24h_flat_or_up() -> None:
+    # AQ-015 B4⑫-d: 严格度对齐后 (默认 0.0), 放行语境为 24h 非负;
+    # 原 "-1.0 轻度下跌仍放行" 用例拆到下方 B4⑫-d 新用例。
     analyzer = _analyzer_with_structure("bullish")
-    res = analyzer.analyze(HIST, current_price=95.0, change_percent=-1.0)
+    res = analyzer.analyze(HIST, current_price=95.0, change_percent=+1.0)
     assert res.suggested_direction == "long"
     assert "一致性门槛" not in res.htf_note
+
+
+def test_long_direction_blocked_when_24h_mildly_down() -> None:
+    """AQ-015 B4⑫-d: 与 AQ-012A 严格度对齐 (更严格一侧) 后, 24h 轻度
+    下跌 (-1%, 原 ±3.0% 口径放行) 的 long 建议也降级 none。"""
+    analyzer = _analyzer_with_structure("bullish")
+    res = analyzer.analyze(HIST, current_price=95.0, change_percent=-1.0)
+    assert res.suggested_direction != "long"
+    assert res.suggested_direction == "none"
+    assert "一致性门槛" in res.htf_note
 
 
 def test_short_direction_blocked_when_24h_rising() -> None:

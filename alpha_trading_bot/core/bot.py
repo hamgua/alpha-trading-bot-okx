@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config.models import Config
+from ..config.thresholds import MIN_TRADE_CONFIDENCE_FLOOR
 from ..utils.observability import record_live_guard_block
 from ..utils.technical import calculate_trend
 from .decision_journal import DecisionJournal
@@ -903,6 +904,12 @@ class TradingBot:
         置信度 46-72% (均值 58.5%), 固定 0.65 门禁仅 15/217 通过且全为 HOLD;
         高 R/R setups 应放行 55-64% 犹豫带。min_confidence_open=0 (关闭门禁)
         时原样返回 0。
+
+        AQ-015 ⑫-b (W6b 模式不对称 b): 返回前钳制到绝对下限
+        MIN_TRADE_CONFIDENCE_FLOOR=0.50 (与 adaptive 侧
+        decision_engine._confidence_gate 同源, 抛硬币下限: 规则/配置只能
+        收紧不能放松)。min_confidence_open=0 的关闭语义保留 (0 不钳制,
+        门禁关闭时原样返回 0)。
         """
         cfg = self.config.trading
         base = cfg.min_confidence_open
@@ -918,8 +925,10 @@ class TradingBot:
                     base,
                     relaxed,
                 )
-            return relaxed
-        return base
+            # AQ-015 ⑫-b: 放宽结果同样不得低于绝对下限
+            return max(relaxed, MIN_TRADE_CONFIDENCE_FLOOR)
+        # AQ-015 ⑫-b: env 下调 min_confidence_open 不得低于 0.50
+        return max(base, MIN_TRADE_CONFIDENCE_FLOOR)
 
     def _position_upl_percent(self, current_price: float) -> Optional[float]:
         """持仓浮动盈亏百分比 (多: (现价-入场)/入场; 空: (入场-现价)/入场)。

@@ -20,6 +20,10 @@ import logging
 from typing import Dict, Any, Optional, List, Tuple
 from dataclasses import dataclass
 
+from alpha_trading_bot.config.thresholds import (
+    STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -584,12 +588,19 @@ class MarketStructureAnalyzer:
         # 2026-11-25 (24h/4h 一致性门槛): 方向建议需与 24h 趋势方向一致。
         # 修复: 11-24 13:43 阴跌中 (24h -5%、HTF sideways, 非 bearish 不被
         # P1-4 冲突守卫拦) 1h 结构仍给 direction=long → 逆势抄底亏损。
-        # long 需 24h 未深跌 (change_percent > -3.0), short 需 24h 未深涨
-        # (< +3.0); change_percent == 0 (未传/未知) 不启用 (零回归,
-        # 4h 半由上方 P1-4 冲突守卫承担)。
+        # AQ-015 B4⑫-d: 门槛严格度与 AQ-012A 对齐 (原内联 ±3.0%):
+        # 取更严格一侧 —— long 需 24h 未负涨跌
+        # (change_percent > -STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT,
+        # 默认 0.0 → 任何负 24h 涨跌即冲突), short 对称 (任何正 24h
+        # 涨跌即冲突); change_percent == 0 (未传/未知) 不启用 (零回归,
+        # 4h 半由上方 P1-4 冲突守卫承担), 与 AQ-012A 同口径。
         if change_percent != 0 and suggested_direction != "none":
-            blocked = (suggested_direction == "long" and change_percent <= -3.0) or (
-                suggested_direction == "short" and change_percent >= 3.0
+            blocked = (
+                suggested_direction == "long"
+                and change_percent < -abs(STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT)
+            ) or (
+                suggested_direction == "short"
+                and change_percent > abs(STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT)
             )
             if blocked:
                 logger.info(
