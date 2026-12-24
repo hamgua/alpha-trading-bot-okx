@@ -4,9 +4,11 @@
 > xfail 翻绿为正式断言（提交号见各提交信息，均带 AQ-015 项号）：
 > a → AQ-015 B4⑫-a（集成层 ATR 开仓门禁）、c → AQ-015 B5⑫（结构
 > SHORT 补 24h 逆势门禁）、d → AQ-015 B4⑫-d（结构一致性门槛对齐
-> AQ-012A，取更严格一侧 0.0）。b 待协调者决策：唯一实现位置在
-> bot._effective_open_confidence_gate（bot.py，不在 AQ-015 允许改动
-> 范围），已上报，测试保留 xfail 登记。
+> AQ-012A，取更严格一侧 0.0）。b 已获总控授权（对
+> bot._effective_open_confidence_gate 返回前钳制到
+> MIN_TRADE_CONFIDENCE_FLOOR=0.50，保留 min_confidence_open=0 关闭
+> 语义，单独提交翻绿），待 bot.py 串行写入窗口（交易工程 B2/B3 完成
+> 后由总控通知开工），测试暂保留 xfail 登记。
 > 以下各项"现状"描述保留为历史记录（基线 main 0698e9c）。
 
 基线: main 0698e9c (v4.1.0)。
