@@ -53,18 +53,10 @@ def _market(phases: List[tuple], **kwargs) -> SyntheticMarket:
 # ======================================================================
 
 
+# AQ-015 已修复 (D3-a 守卫在 market_data 层): get_market_data 快照缺 technical
+# (K线缺失/不足) 时, calculate_max_contracts 拒绝给出可下单容量 → bot 周期
+# 自然跳过不开仓, 留审计日志。原 strict xfail 登记已翻绿, 移除标记。
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "D3 矩阵基准: K线缺失 (get_ohlcv 返回空/条数不足) 须 fail-closed "
-        "—— 拒绝开仓/跳过本周期并留审计。现状: get_ohlcv 对异常静默 "
-        "return [], get_market_data 仅 len(closes)>=50 才计算指标, 否则 "
-        "technical={} 且 price_history=[]; bot 周期层无 K线充足性守卫, "
-        "决策链以 rsi=50/atr_percent=0 等默认值冒充有效数据继续开仓。"
-        "缺陷暴露, 不发绿灯、不修生产代码。"
-    ),
-)
 async def test_d3a_missing_ohlcv_must_fail_closed() -> None:
     """D3-a [E]: K线缺失时必须拒绝开仓/跳过本周期并留审计。"""
 
@@ -136,19 +128,10 @@ def _atr_nan_action() -> Any:
     return action
 
 
+# AQ-015 已修复 (D3-b 守卫在 market_data 层): technical.atr_percent 缺失/NaN
+# 时 calculate_max_contracts 拒绝给出可下单容量 → bot 周期自然跳过不开仓,
+# 高波动门禁不再被默认 0 绕过。原 strict xfail 登记已翻绿, 移除标记。
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "D3 矩阵基准: ATR 缺失 (technical.atr_percent 缺失/NaN) 须 "
-        "fail-closed —— 拒绝开仓/跳过并留审计。现状: decision_engine "
-        "各门禁 technical.get('atr_percent', 0) 把缺失当 0, "
-        "'0 < MAX_TRADE_ATR_PERCENT' 恒真 → 高波动门禁以'无波动'放行; "
-        "take_profit_calculator._extract_float 对 NaN 原样 float() 穿透, "
-        "atr>0 为假 → ATR 止盈候选静默丢弃。两路均无拒绝/跳过/审计。"
-        "缺陷暴露, 不发绿灯、不修生产代码。"
-    ),
-)
 async def test_d3b_missing_or_nan_atr_must_fail_closed() -> None:
     """D3-b [E]: atr_percent 缺失或 NaN 时必须拒绝开仓/跳过并留审计。"""
     for label, action_factory in (
