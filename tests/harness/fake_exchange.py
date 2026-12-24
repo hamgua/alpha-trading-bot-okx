@@ -298,6 +298,26 @@ class FakeExchange:
             ],
         }
 
+    def private_get_account_config(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """OKX GET /api/v5/account/config — posMode 端点 (AQ-015 B3 附加保真)。
+
+        真实 OKX 暴露此端点, 生产 OrderService._detect_pos_mode 依赖它识别
+        持仓模式。替身按 position_mode 输出: net → net_mode, dual →
+        long_short_mode。纯附加端点, 不改变既有读路径语义。
+        """
+        return {
+            "code": "0",
+            "data": [
+                {
+                    "posMode": (
+                        "long_short_mode"
+                        if self._position_mode == "dual"
+                        else "net_mode"
+                    )
+                }
+            ],
+        }
+
     def public_get_market_ticker(self, params: Dict[str, Any]) -> Dict[str, Any]:
         return {"code": "0", "data": [self.market.ticker()]}
 

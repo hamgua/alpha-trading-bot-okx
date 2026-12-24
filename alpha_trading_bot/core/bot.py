@@ -2609,6 +2609,7 @@ class TradingBot:
                 amount=amount,
                 price=limit_px,
                 order_type="limit",
+                position_side=side,
                 post_only=True,
             )
             if not order_id:
@@ -2689,11 +2690,18 @@ class TradingBot:
                 )
                 close_side = "buy" if side == "short" else "sell"
                 try:
+                    # 2026-12 AQ-015 B3 ②a/②b: 保护性平仓携带 CLOSE intent
+                    # + 被平仓腿 (net 模式由 OrderService 归一为
+                    # reduceOnly+posSide=net; hedge 模式校验腿与方向一致)
+                    from ..exchange.models.orders import OrderIntent
+
                     await self._exchange.create_order(
                         symbol=self.config.exchange.symbol,
                         side=close_side,
                         amount=actual_amount,
                         price=None,
+                        intent=OrderIntent.CLOSE,
+                        position_side=side,
                     )
                 except Exception as e:
                     logger.critical("[开仓] 碎仓清理失败: %s", e)
@@ -2711,11 +2719,14 @@ class TradingBot:
                 spread * 100,
             )
         else:
+            # 2026-12 AQ-015 B3 ②a: 开仓单携带 position_side 腿字段
+            # (hedge 模式必带; net 模式由 OrderService 归一, 零回归)
             order_id = await self._exchange.create_order(
                 symbol=self.config.exchange.symbol,
                 side=open_side,
                 amount=amount,
                 price=None,
+                position_side=side,
             )
 
         if not order_id:
@@ -2834,11 +2845,17 @@ class TradingBot:
             try:
                 # 2026-11-24: 方向感知紧急平仓 (空仓平仓=buy)
                 close_side = "buy" if side == "short" else "sell"
+                # 2026-12 AQ-015 B3 ②a/②b: 保护性平仓携带 CLOSE intent
+                # + 被平仓腿
+                from ..exchange.models.orders import OrderIntent
+
                 close_order_id = await self._exchange.create_order(
                     symbol=self.config.exchange.symbol,
                     side=close_side,
                     amount=amount,
                     price=None,
+                    intent=OrderIntent.CLOSE,
+                    position_side=side,
                 )
                 if close_order_id:
                     logger.info(f"[止损保护] 紧急平仓成功: {close_order_id}")
@@ -2933,11 +2950,18 @@ class TradingBot:
         # 2) 全量平仓后到撤单完成前, 止损/止盈单仍存活, 构成反向触发窗口。
         failed_cancel_ids = await self._cancel_protection_orders_before_close()
 
+        # 2026-12 AQ-015 B3 ②a/②b: 平仓单携带 CLOSE intent + 被平仓腿
+        # (AQ-009#3 只减语义 / AQ-010 H-5: net 模式由 OrderService 归一为
+        # reduceOnly+posSide=net; hedge 模式校验腿与方向一致)
+        from ..exchange.models.orders import OrderIntent
+
         order_id = await self._exchange.create_order(
             symbol=self.config.exchange.symbol,
             side=close_side,
             amount=amount,
             price=None,
+            intent=OrderIntent.CLOSE,
+            position_side=position.side,
         )
 
         from ..exchange.client import ExchangeClient
