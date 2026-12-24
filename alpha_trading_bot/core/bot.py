@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import inspect
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -106,6 +107,13 @@ class TradingBot:
         # P1 fix: 交易执行中标记（周期超时时改用软等待, 防止硬取消
         # 把 "市价单已成交、止损单未创建" 的窗口切成裸仓）
         self._trade_execution_in_progress = False
+        # AQ-015 ③ 开仓互斥: 进程内异步锁 (同一时刻仅一笔开仓在途;
+        # 主通道 + 超卖抄底/高潮做空/趋势跟踪独立通道全部经 _open_position
+        # 收口)。惰性创建避免无事件循环环境下构造。
+        self._open_position_lock: Optional[asyncio.Lock] = None
+        # AQ-015 ③ 启动对账兜底: 重启后首轮开仓前先与交易所对账,
+        # 确认交易所无仓才允许开 (STARTUP_SYNC_ONLY 语义之上的兜底)
+        self._startup_open_reconciled = False
 
     @property
     def exchange(self):
@@ -163,6 +171,41 @@ class TradingBot:
             logger.error(f"初始化失败: {e}")
             return False
 
+    async def _verify_empty_position(
+        self,
+    ) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """AQ-015 ①b: 持仓首查空后的追加验证 (AQ-009#2/D5)。
+
+        用带验证语义的查询链复核"无仓"结论: 优先
+        ExchangeClient.get_position_with_retry (状态变化时额外验证 +
+        _last_query_failed 失败标记, 验证多次不一致以 API 为准);
+        替身/旧式客户端无该链时裸复查一次兜底。
+
+        Returns:
+            (position_data, query_failed):
+            - (仓位, False): 验证确认有仓 (首查空为瞬时抖动)
+            - (None, False): 查询成功且确认无仓 (调用方可安全清理本地)
+            - (None, True): 验证链异常/查询失败 (必须保留本地状态)
+        """
+        verifier = getattr(self._exchange, "get_position_with_retry", None)
+        if inspect.iscoroutinefunction(verifier):
+            try:
+                verified = await verifier()
+            except Exception as e:
+                logger.warning(f"[持仓对账] 首查空追加验证查询异常: {e}")
+                return None, True
+            if verified is not None:
+                return verified, False
+            if getattr(self._exchange, "last_query_failed", False):
+                return None, True
+            return None, False
+        # 无验证链的客户端 → 裸复查一次兜底 (异常即保留本地)
+        try:
+            return await self._exchange.get_position(), False
+        except Exception as e:
+            logger.warning(f"[持仓对账] 首查空复查异常: {e}")
+            return None, True
+
     async def _check_stop_order_recovery(self) -> None:
         """检查并恢复止损单"""
         # 从交易所获取最新持仓状态
@@ -176,6 +219,16 @@ class TradingBot:
 
         # 检查是否需要恢复止损单
         if not self.position_manager.has_position():
+            # AQ-015 ①b (AQ-009#2): 首查空 ≠ 无仓 —— 孤儿单清理前追加验证,
+            # 瞬时空响应不得撤除真实保护单; 验证异常/不足 → 跳过清理留审计,
+            # 查询成功且确认无仓才清理 (与周期对账同一验证链)。
+            verified_data, verify_failed = await self._verify_empty_position()
+            if verify_failed or verified_data is not None:
+                logger.warning(
+                    "[止损恢复] 持仓首查空但验证未确认无仓，跳过孤儿单清理，"
+                    "等待下一次启动对账重试"
+                )
+                return
             # P0 fix: 无持仓时交易所侧若仍有残留保护单, 必然是孤儿单
             # (平仓后取消失败/崩溃遗留), 后续触发可能反向开仓 → 统一清理
             await self._cleanup_orphan_algo_orders()
@@ -459,6 +512,11 @@ class TradingBot:
                 logger.warning("[决策日志] 回填失败（周期不受影响）: %s", e)
 
         # 3. 检查当前持仓状态
+        # AQ-015 ①b (AQ-009#2/D5): 首查空 ≠ 无仓 —— 交易所可能瞬时一致性抖动。
+        # 首查空且本地有仓 → 追加验证链 (ExchangeClient.get_position_with_retry
+        # + last_query_failed, 与 account_service._last_query_failed 语义对齐):
+        # 验证确认有仓 → 按有仓继续; 验证异常/不足 → 保留本地状态、不清缓存、
+        # 不撤保护单、本轮跳过清理并留审计; 查询成功且确认无仓 → 才清理。
         try:
             position_data = await self._exchange.get_position()
             api_query_failed = False
@@ -466,6 +524,24 @@ class TradingBot:
             logger.error(f"[持仓状态] 获取持仓失败: {e}")
             position_data = None
             api_query_failed = True
+
+        if (
+            position_data is None
+            and not api_query_failed
+            and self.position_manager.has_position()
+        ):
+            position_data, verify_failed = await self._verify_empty_position()
+            if verify_failed:
+                api_query_failed = True
+                logger.warning(
+                    "[持仓对账] 首查空但追加验证失败，保留本地持仓状态不清理、"
+                    "不撤保护单，等待下一周期重试"
+                )
+            elif position_data is not None:
+                logger.info(
+                    "[持仓对账] 首查空为瞬时抖动，验证确认持仓仍在，按有仓继续"
+                )
+
         if position_data:
             self.position_manager.update_from_exchange(position_data)
         elif api_query_failed:
@@ -2454,6 +2530,54 @@ class TradingBot:
             return entry_price * (1 - tp_dist)
         return entry_price * (1 + tp_dist)
 
+    async def _confirm_exchange_flat(self) -> bool:
+        """AQ-015 ③: 启动对账兜底 —— 确认交易所侧无持仓 (带验证链)。
+
+        重启后首轮开仓前调用: 交易所仍有仓 (本地状态丢失/未同步) 时
+        同步本地并拒绝开仓; 查询失败/验证不足 → 无法确认 → 拒绝开仓
+        (保守方向)。
+
+        Returns:
+            True → 确认交易所无仓 (允许开仓); False → 拒绝开仓。
+        """
+        get_position = getattr(self._exchange, "get_position", None)
+        if not inspect.iscoroutinefunction(get_position):
+            # 替身/旧式客户端未暴露异步持仓查询 → 跳过启动对账
+            # (保持 ③ 之前行为, 不因对账阻断开仓)
+            return True
+        try:
+            position_data = await get_position()
+        except Exception as e:
+            logger.warning(f"[开仓对账] 启动对账查询失败，无法确认无仓，拒绝开仓: {e}")
+            return False
+        if position_data is not None and not isinstance(position_data, dict):
+            # 不可解析响应兜底: 生产 ExchangeClient.get_position 只返回
+            # dict/None, 此分支仅替身/旧式客户端未配置 get_position 时
+            # 命中 —— 无仓位证据 → 按无仓继续 (与 ③ 之前行为一致)
+            logger.warning(
+                "[开仓对账] 启动对账持仓响应不可解析，按无仓继续开仓流程"
+            )
+            position_data = None
+        if position_data is None:
+            # 首查空 → 追加验证 (与 ①b 同口径), 防瞬时空响应放行重复开仓
+            position_data, verify_failed = await self._verify_empty_position()
+            if verify_failed:
+                logger.warning(
+                    "[开仓对账] 启动对账首查空且验证失败，无法确认无仓，拒绝开仓"
+                )
+                return False
+            if position_data is not None and not isinstance(position_data, dict):
+                # 同上: 验证链替身响应不可解析 → 按无仓继续
+                position_data = None
+        if position_data is not None:
+            logger.warning(
+                "[开仓对账] 启动对账发现交易所持仓，同步本地状态并拒绝开仓 "
+                "(AQ-015 ③ 重启兜底)"
+            )
+            self.position_manager.update_from_exchange(position_data)
+            return False
+        return True
+
     async def _open_position(
         self,
         price: float,
@@ -2464,20 +2588,40 @@ class TradingBot:
         tp_price_override: Optional[float] = None,
         origin: str = "ai",
     ) -> bool:
-        """开仓包装: 设置在途交易标记 (P1: 周期超时软等待, 防硬取消)"""
-        self._trade_execution_in_progress = True
-        try:
-            return await self._open_position_impl(
-                price=price,
-                size_factor=size_factor,
-                side=side,
-                atr_percent=atr_percent,
-                stop_price_override=stop_price_override,
-                tp_price_override=tp_price_override,
-                origin=origin,
-            )
-        finally:
-            self._trade_execution_in_progress = False
+        """开仓包装: 设置在途交易标记 (P1: 周期超时软等待, 防硬取消)
+
+        AQ-015 ③ 开仓互斥: 进程内 asyncio.Lock 收口全部开仓路径
+        (主通道 + 超卖抄底/高潮做空/趋势跟踪独立通道), 同一时刻仅一笔
+        开仓在途; 锁内二次确认本地无仓 (并发第二笔拒绝) + 重启后首轮
+        开仓前交易所对账兜底 (_confirm_exchange_flat)。
+        """
+        if self._open_position_lock is None:
+            self._open_position_lock = asyncio.Lock()
+        async with self._open_position_lock:
+            # 锁内二次确认: 并发/重复开仓尝试在互斥窗口后看到已有仓位 → 拒绝
+            if self.position_manager.has_position():
+                logger.warning(
+                    "[开仓互斥] 本地已有持仓，拒绝开仓 (AQ-015 ③ 同一时刻仅一笔)"
+                )
+                return False
+            # 重启后首轮开仓兜底: 先与交易所对账, 确认无仓才放行
+            if not self._startup_open_reconciled:
+                if not await self._confirm_exchange_flat():
+                    return False
+                self._startup_open_reconciled = True
+            self._trade_execution_in_progress = True
+            try:
+                return await self._open_position_impl(
+                    price=price,
+                    size_factor=size_factor,
+                    side=side,
+                    atr_percent=atr_percent,
+                    stop_price_override=stop_price_override,
+                    tp_price_override=tp_price_override,
+                    origin=origin,
+                )
+            finally:
+                self._trade_execution_in_progress = False
 
     async def _open_position_impl(
         self,
@@ -2871,12 +3015,22 @@ class TradingBot:
 
         atr_percent: 0~1 比率的 ATR(1h), 供追踪止损的 2R 追踪段使用
         (0 → 追踪段关闭, 保本段仍可用; 旧调用不传零回归)。
+
+        AQ-015 ⑧: StopLossManager 上报 "unprotected" (建新+兜底均失败
+        且复查确无任何保护) → 按现有 adaptive 口径立即保护性平仓,
+        不允许裸仓 (AQ-009#5 "缺保补挂失败按授权只减、持续告警")。
         """
         if self._stop_loss_manager is None:
             return
-        await self._stop_loss_manager.update_stop_loss(
+        status = await self._stop_loss_manager.update_stop_loss(
             current_price, atr_percent=atr_percent
         )
+        if status == "unprotected" and self.position_manager.has_position():
+            logger.critical(
+                "[止损保护] 持仓无任何交易所止损保护，立即市价保护性平仓 "
+                "(AQ-015 ⑧)"
+            )
+            await self._close_position(current_price)
 
     async def _create_stop_loss_with_retry(
         self,
