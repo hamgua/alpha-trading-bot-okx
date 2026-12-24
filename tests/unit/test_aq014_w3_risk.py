@@ -11,8 +11,8 @@
   读取 position_data["daily_pnl_percent"] 但无人写入 → 日亏熔断在生产中
   永不触发、风险日志回撤恒 0.00%'
 
-R7 为正例/反例断言 (应通过); R8 为 [E] 类缺陷暴露 → strict xfail 登记,
-仅登记不阻断, 不修生产代码。全部跑在 tests/harness 装置上, 不触网、不读 .env。
+R7 为正例/反例断言 (应通过); R8 两例已由 AQ-015 B5 修复翻绿
+(熔断链路通电: 生产调用方 + assess_risk 回撤回落累计), 提交见 git log。全部跑在 tests/harness 装置上, 不触网、不读 .env。
 """
 
 import logging
@@ -294,41 +294,22 @@ def _production_record_trade_result_callers() -> List[str]:
     return callers
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-010 P0-2 (交易工程结论原文): 'CircuitBreakerBoundary.record_loss "
-        "仅被 RiskControlManager.record_trade_result 调用, 而 record_trade_"
-        "result 全仓库无生产调用方 (仅委托壳与测试); trigger_breaker/"
-        "update_high_water_mark 同样无调用'。期望: 生产路径喂入亏损后熔断"
-        "链路可达。缺陷暴露, 仅登记不阻断、不修生产代码。"
-    ),
-)
 def test_r8_record_trade_result_has_no_production_caller() -> None:
-    """R8 [E]: 日亏熔断输入链路在生产中不存在调用方 (AQ-010 P0-2)。"""
+    """R8 [R]: AQ-015 B5 已修复 —— 平仓确认/补记后生产路径调用
+    record_trade_result 喂入真实盈亏, 熔断输入链路通电。"""
     callers = _production_record_trade_result_callers()
     assert callers, (
         "AQ-010 P0-2 (交易工程结论原文): 'record_trade_result 全仓库无生产"
         "调用方 (仅委托壳 managers/risk_manager.py:185 与测试)' → 日亏熔断"
         "输入链路死链路。期望: 平仓/补记后生产路径调用 record_trade_result "
-        "喂入亏损。缺陷暴露, 仅登记不阻断、不修生产代码。"
+        "喂入亏损。AQ-015 B5 已修复 (adaptive_bot 平仓/补记接线)。"
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-010 P0-2 (交易工程结论原文): 'assess_risk 读取 position_data"
-        "[\"daily_pnl_percent\"] (risk_manager.py:384), 但 adaptive_bot 传入"
-        "的持仓字典来自 OKX 持仓查询, 无该字段, 无人写入 → 日亏熔断在生产"
-        "中永不触发、风险日志回撤恒 0.00%'。缺陷暴露, 仅登记不阻断、不修"
-        "生产代码。"
-    ),
-)
 async def test_r8_assess_risk_drawdown_never_reflects_losses() -> None:
-    """R8 [E]: 即使亏损经 record_trade_result 喂入, assess_risk (OKX 口径
-    position_data, 无 daily_pnl_percent) 回撤恒 0 —— 风险日志口径失效。"""
+    """R8 [R]: AQ-015 B5 已修复 —— record_trade_result 喂入的亏损经
+    当日累计回落到 assess_risk, 风险日志回撤不再恒 0。"""
     from alpha_trading_bot.ai.adaptive.risk_manager import RiskControlManager
 
     rm = RiskControlManager()  # 默认 RiskConfig: 熔断阈值 3%
@@ -342,6 +323,7 @@ async def test_r8_assess_risk_drawdown_never_reflects_losses() -> None:
     assert state.current_drawdown >= 0.03, (
         "AQ-010 P0-2 (原文): 'assess_risk 读取 position_data[\"daily_pnl_"
         "percent\"] 但无人写入 → 日亏熔断在生产中永不触发、风险日志回撤恒 "
-        "0.00%'。现状: 喂入 4% 亏损后回撤仍为 0。期望: 日亏反映到风险评估。"
-        "缺陷暴露, 仅登记不阻断、不修生产代码。"
+        "0.00%'。AQ-015 B5 已修复: 无注入时 assess_risk 回落到 "
+        "record_trade_result 当日累计盈亏 (比例口径 -0.04), 喂入 4% "
+        "亏损后回撤应反映为 4%。"
     )

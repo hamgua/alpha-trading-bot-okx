@@ -4,7 +4,7 @@
 - 场景矩阵: AQ-014 第一阶段矩阵设计 (msg_f1d367297efd)
   · L2 持久化损坏: '备份目录可回退；损坏不崩溃、不误判无仓' [A|S|E2|N]
   · L4 adaptive 周期调度: 'AQ-010 发现1：等待在超时内→非首轮确定性不执行
-    ([E] xfail 登记，修复翻 PASS)' [A|A|E2|E+AQ-010#1]
+    (AQ-015 B5 已修复翻 PASS)' [A|A|E2|E+AQ-010#1]
   · L6 周期超时在途交易: '软等待不硬取消 (bot.py:396/adaptive:385 已有)；
     宽限期后任务留后台的告警可观测' [A|S/B|E2|R/N]
 - AQ-010 H-1/发现1 (技术负责人报告 msg_2c5025553e35 原文): 'adaptive 模式
@@ -17,7 +17,7 @@
   启动 (drawdown_guard.py:213-220，fail-open 丢闩)'。
 
 L2 按任务书口径: 按现状断言 (fail-open) 并标注风险方向, 矩阵标 [N] 非 [E]。
-L4 为 [E] strict xfail (仅登记不阻断, 不修生产代码)。
+L4 已由 AQ-015 B5 修复翻绿 (AQ-010 H-1: 等待移出超时包装, 提交见 git log)。
 L6 为 [R/N] 正反例, 应通过。时间常量压缩说明见各 docstring: 被测分支
 (软等待/硬取消/超时包装结构) 全部为生产代码, 仅时间常量按生产比例压缩。
 """
@@ -165,43 +165,31 @@ async def test_l2_corrupt_drawdown_baseline_fail_open_loses_latch(
 
 
 # ======================================================================
-# L4 adaptive 周期调度 [E+AQ-010 H-1 → strict xfail, 仅登记不阻断]
+# L4 adaptive 周期调度 [E+AQ-010 H-1 → AQ-015 B5 已修复, 翻绿]
 # ======================================================================
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-010 H-1/发现1 (技术负责人报告 msg_2c5025553e35 原文): 'adaptive "
-        "模式把调度等待包进 300 秒周期超时，默认 15 分钟周期下首轮之后交易"
-        "主体基本不可达 … _adaptive_trading_cycle 第一步就是 wait_for_next_"
-        "cycle (adaptive_bot.py:421)，整个任务被 TRADING_CYCLE_TIMEOUT=300s "
-        "包裹 … 15 分钟周期等待最长约 900s>300s：多数周期会在等待阶段被超时"
-        "取消并打 ERROR\"周期超时\"'。建议: 'adaptive 等待移出超时包装，与 "
-        "standard 对齐 (H-1)'。期望: 调度等待不计入周期超时, 等待超限时周期"
-        "主体仍执行。现状: 等待阶段即被取消, 周期主体不可达。缺陷暴露, 仅"
-        "登记不阻断、不修生产代码。"
-    ),
-)
 async def test_l4_scheduling_wait_must_not_count_toward_cycle_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """L4 [E]: 15 分钟周期等待 (>300s 口径) 不得被周期超时误取消。
+    """L4 [R]: 15 分钟周期等待 (>300s 口径) 不得被周期超时误取消。
+
+    AQ-015 B5 翻绿 (AQ-010 H-1 修复: adaptive_bot._run_cycle_with_timeout
+    把调度等待移出超时包装, 与 standard bot.py 口径对齐)。
 
     装置等效驱动 (任务书口径: 不绕过断言): AdaptiveTradingBot 真实装配 +
-    生产 TradingScheduler/calculate_cycle_timing 计算等待。等待时长无需
-    压缩: AQ-013D 后 min_wait=max(30, cycle*60)=900s, 非首轮等待恒 ≥900s
-    (> 生产 300s 超时, 即 W2 任务书 '013D 后等待恒≥900s 使该缺陷更尖锐');
-    仅超时常量压缩 300s→0.1s (保持 等待>超时 的生产关系), 任务在等待
-    阶段即被取消, 不会真实等待 900s。时钟固定于边界前 0.3s 保证调度
-    日志确定性。修复方向 (H-1): 等待移出超时包装, 与 standard 对齐。
+    生产 TradingScheduler.wait_for_next_cycle 流程 (first_run 语义不变)。
+    修复后等待不再计入周期超时, 等待结束后周期主体必须开始执行;
+    为避免真实等待 ≥900s (AQ-013D 下限), 仅把调度计算出的等待时长压缩为
+    0.3s, 保持 "等待 > 周期超时" 的生产关系 (0.3s > 0.1s)。
     """
     monkeypatch.chdir(tmp_path)  # 隔离组件相对路径
     from alpha_trading_bot.core import trading_scheduler as ts_module
     from alpha_trading_bot.core.adaptive_bot import AdaptiveTradingBot
+    from alpha_trading_bot.core.cycle_timing import CycleTiming
 
-    # 固定时钟: 00:14:59.7 → 距 00:15:00 边界 0.3s (生产 calculate_cycle_timing)
+    # 固定时钟: 00:14:59.7 → 调度日志确定性
     fixed_now = datetime(2026, 1, 1, 0, 14, 59, 700000)
 
     class _FixedDatetime(datetime):
@@ -214,6 +202,15 @@ async def test_l4_scheduling_wait_must_not_count_toward_cycle_timeout(
             return fixed_now
 
     monkeypatch.setattr(ts_module, "datetime", _FixedDatetime)
+    # AQ-015 B5 适配: 调度等待压缩为 0.3s (生产 AQ-013D 下限恒 ≥900s),
+    # 保持 等待(0.3s) > 周期超时(0.1s) 的生产关系, 不真实等待 900s
+    monkeypatch.setattr(
+        ts_module,
+        "calculate_cycle_timing",
+        lambda *_a, **_k: CycleTiming(
+            next_time=fixed_now, wait_seconds=0.3, random_offset=0
+        ),
+    )
 
     config = build_harness_config(cycle_minutes=15, random_offset_range=0)
     bot = AdaptiveTradingBot(config)
@@ -221,18 +218,19 @@ async def test_l4_scheduling_wait_must_not_count_toward_cycle_timeout(
     bot._exchange = FakeExchange(market, symbol=SYMBOL, balance=1000.0)
     bot._ai_client = ScriptedAIClient([{"signal": "HOLD", "confidence": 0.5}])
 
-    # 压缩周期超时: 生产 300s → 0.1s (等待恒 ≥900s ≫ 生产 300s,
-    # 压缩后仍 等待>超时; 任务在等待阶段被取消, 不会真实等 900s)
+    # 压缩周期超时: 生产 300s → 0.1s (保持 等待>超时 的生产关系;
+    # 等待在超时包装之外, 不应在等待阶段被取消)
     monkeypatch.setattr(AdaptiveTradingBot, "TRADING_CYCLE_TIMEOUT", 0.1)
 
     caplog.set_level(logging.INFO, logger="alpha_trading_bot")
     await bot._run_cycle_with_timeout(first_run=False)
 
-    # 期望 (H-1 修复方向: 等待移出超时包装, 与 standard bot.py:373 对齐):
+    # 期望 (AQ-015 B5 已修复: 等待移出超时包装, 与 standard bot.py:373 对齐):
     # 调度等待 (生产恒 ≥900s) 超过周期超时 (300s) 时, 周期主体仍须开始执行
     assert "开始新的自适应交易周期" in caplog.text, (
-        "调度等待 (生产恒 ≥900s, AQ-013D 下限) 超过周期超时 (300s) 时, "
-        "周期主体在等待阶段被误取消 —— AQ-010 H-1: 交易主体基本不可达"
+        "调度等待 (测试压缩为 0.3s, 生产恒 ≥900s, AQ-013D 下限) 超过周期超时"
+        " (0.1s) 时, 周期主体必须在等待结束后开始执行 —— AQ-010 H-1 "
+        "已由 AQ-015 B5 修复 (等待移出超时包装)"
     )
 
 
