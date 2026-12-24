@@ -231,7 +231,13 @@ class FailureInjector:
                 for rule in _rules:
                     if not self._matches(rule, call_index, bound, _kwargs):
                         continue
-                    return self._apply(rule, _orig, _args, _kwargs)
+                    # action 若返回可等待对象 (如 wrapped() 协程),
+                    # 必须在此消费; 否则调用方拿到的是未被 await 的
+                    # 协程对象, GC 时报 "coroutine never awaited"
+                    result = self._apply(rule, _orig, _args, _kwargs)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    return result
                 return await _orig(*_args, **_kwargs)
 
             setattr(exchange, method, wrapper)
