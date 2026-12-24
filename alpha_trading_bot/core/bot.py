@@ -3015,12 +3015,22 @@ class TradingBot:
 
         atr_percent: 0~1 比率的 ATR(1h), 供追踪止损的 2R 追踪段使用
         (0 → 追踪段关闭, 保本段仍可用; 旧调用不传零回归)。
+
+        AQ-015 ⑧: StopLossManager 上报 "unprotected" (建新+兜底均失败
+        且复查确无任何保护) → 按现有 adaptive 口径立即保护性平仓,
+        不允许裸仓 (AQ-009#5 "缺保补挂失败按授权只减、持续告警")。
         """
         if self._stop_loss_manager is None:
             return
-        await self._stop_loss_manager.update_stop_loss(
+        status = await self._stop_loss_manager.update_stop_loss(
             current_price, atr_percent=atr_percent
         )
+        if status == "unprotected" and self.position_manager.has_position():
+            logger.critical(
+                "[止损保护] 持仓无任何交易所止损保护，立即市价保护性平仓 "
+                "(AQ-015 ⑧)"
+            )
+            await self._close_position(current_price)
 
     async def _create_stop_loss_with_retry(
         self,

@@ -77,7 +77,7 @@ class StopLossManager:
 
     async def update_stop_loss(
         self, current_price: float, atr_percent: float = 0.0
-    ) -> None:
+    ) -> Optional[str]:
         """更新止损订单（带容错判断，避免频繁更新，支持做多/做空）
 
         智能止损模式下，新增"当前价与建仓价容错"判断：
@@ -87,14 +87,25 @@ class StopLossManager:
         trailing 生效时强制更新 (不进容错比较) —— 保本/上移若被容错吞掉,
         仓位利润会回吐到 0R 附近。atr_percent 为 0~1 比率 (0 → 追踪段关闭,
         保本段仍可用); 旧调用不传该参数零回归。
+
+        AQ-015 ⑧ (AQ-009#5 "新验后撤旧" / AQ-010 H-3 / O7): 撤建顺序改为
+        先建新单确认成功再撤旧单, 消除"撤旧成功+建新全败"裸奔窗口;
+        建新失败立即复查交易所保护状态 (旧单仍在 → 保旧+告警, 下一周期
+        强制补挂); 复查确无保护 → 安全距离兜底再挂一次; 仍无保护 →
+        返回 "unprotected", 调用方按 adaptive 口径立即保护性平仓。
+
+        Returns:
+            None → 正常 (更新成功/跳过/保旧);
+            "unprotected" → 建新与兜底均失败且复查确无任何保护,
+            调用方必须立即保护性平仓 (不允许裸仓)。
         """
         if not self._position_manager.has_position():
-            return
+            return None
 
         position = self._position_manager.position
         if position is None:
             logger.error("[止损更新] 数据不一致: has_position=True 但 position 为 None")
-            return
+            return None
 
         # 价格追踪 (最高/最低价) —— 追踪止损的极值来源; 幂等 (max/min),
         # 与 adaptive_bot 的直接调用同语义, 补上 standard bot 从不更新极值的缺口
@@ -129,7 +140,7 @@ class StopLossManager:
                         f"({price_vs_entry_percent * 100:.4f}%) < "
                         f"容错({price_vs_entry_tolerance * 100}%)，跳过止损更新"
                     )
-                    return
+                    return None
 
         # 使用统一止损计算入口，自动判断做多/做空（M2修复：统一参数来源）
         #
@@ -216,7 +227,7 @@ class StopLossManager:
                 logger.info(f"[止损更新] 止损单设置完成: {stop_order_id}")
             else:
                 logger.error("[止损更新] 止损单创建失败，已达最大重试次数")
-            return
+            return None
 
         tolerance = self._config.stop_loss.stop_loss_tolerance_percent
         old_stop = self._position_manager.last_stop_price
@@ -236,14 +247,66 @@ class StopLossManager:
             logger.info(
                 f"[止损更新] 变化率:{price_diff_percent * 100:.4f}% < 容错:{tolerance * 100}%({tolerance * current_price:.1f}美元), 跳过更新"
             )
-            return
+            return None
 
         old_stop_order_id = self._position_manager.stop_order_id
         current_existing_id = await self.get_existing_stop_order_id()
 
+        # AQ-015 ⑧: 新验后撤旧 —— 先建新单并确认成功, 再撤旧单。
+        # 旧顺序 (先撤旧再建新) 在"撤旧成功+建新全败"时留下裸奔窗口
+        # (AQ-010 H-3 / O7); 新顺序下建新失败时旧单未动, 持仓仍有保护。
+        logger.info(f"[止损更新] 创建新止损单: 止损价={new_stop}, 方向={stop_side}")
+        stop_order_id = await self.create_stop_loss_with_retry(
+            position.amount,
+            new_stop,
+            current_price,
+            stop_side=stop_side,
+        )
+
+        if not stop_order_id:
+            # 建新失败 → 立即复查交易所保护状态 (旧单是否仍在)
+            still_protected_id = await self.get_existing_stop_order_id()
+            if still_protected_id:
+                # 保旧: 旧单从未被撤, 持仓不裸奔; 下一周期强制补挂
+                # (trailing 持续生效, force_update 每周期重试)
+                logger.critical(
+                    "[止损更新] 止损单创建失败且重试耗尽！交易所旧止损单仍在 "
+                    f"({still_protected_id})，保留旧单保护不裸奔，下一周期强制补挂"
+                )
+                return None
+            # 复查确无任何保护 → 按安全距离兜底再挂一次
+            logger.critical(
+                "[止损更新] 新止损单创建失败且复查无任何保护！尝试按安全距离"
+                f"兜底挂单 (方向={position.side}, 当前价={current_price})"
+            )
+            fallback_stop = AdaptiveStopLossManager._calc_safe_stop_price(
+                current_price, position.side
+            )
+            if fallback_stop is not None:
+                fallback_id = await self.create_stop_loss_with_retry(
+                    position.amount,
+                    fallback_stop,
+                    current_price,
+                    max_retries=1,
+                    stop_side=stop_side,
+                )
+                if fallback_id:
+                    self._position_manager.set_stop_order(fallback_id, fallback_stop)
+                    logger.warning(
+                        f"[止损更新] 兜底止损单创建成功: {fallback_id} "
+                        f"(止损价={fallback_stop:.1f})"
+                    )
+                    return None
+            # 仍无保护 → 上报 unprotected, 调用方按 adaptive 口径立即
+            # 保护性平仓 (AQ-009#5 "缺保补挂失败按授权只减、持续告警")
+            logger.critical(
+                "[止损更新] 兜底止损单仍创建失败，持仓当前无交易所止损保护，需人工介入！"
+            )
+            return "unprotected"
+
+        # 建新成功 → 撤旧单 (新验后撤旧; 旧单可能已触发/失效)
         if current_existing_id:
-            logger.info(f"[止损更新] 交易所现有止损单: {current_existing_id}")
-            logger.info(f"[止损更新] 取消交易所现有止损单: {current_existing_id}")
+            logger.info(f"[止损更新] 取消交易所旧止损单: {current_existing_id}")
             cancel_result = await self._exchange.cancel_algo_order(
                 str(current_existing_id), self._config.exchange.symbol
             )
@@ -255,50 +318,18 @@ class StopLossManager:
                     f"[止损更新] 止损单已不存在(可能已触发): {current_existing_id}"
                 )
             else:
-                logger.warning(f"[止损更新] 取消止损单失败: {current_existing_id}")
+                logger.critical(
+                    f"[止损更新] 取消旧止损单失败: {current_existing_id}，"
+                    "旧单可能与新单短暂共存，需人工检查"
+                )
         else:
             logger.info("[止损更新] 交易所无现有止损单")
             if old_stop_order_id:
                 logger.info(f"[止损更新] 本地记录 {old_stop_order_id} 已失效")
 
-        logger.info(f"[止损更新] 创建新止损单: 止损价={new_stop}, 方向={stop_side}")
-        stop_order_id = await self.create_stop_loss_with_retry(
-            position.amount,
-            new_stop,
-            current_price,
-            stop_side=stop_side,
-        )
-
-        if stop_order_id:
-            self._position_manager.set_stop_order(stop_order_id, new_stop)
-            logger.info(f"[止损更新] 止损单设置完成: {stop_order_id}")
-            return
-
-        logger.critical(
-            "[止损更新] 新止损单创建失败且重试耗尽！尝试按安全距离兜底挂单 "
-            f"(方向={position.side}, 当前价={current_price})"
-        )
-        fallback_stop = AdaptiveStopLossManager._calc_safe_stop_price(
-            current_price, position.side
-        )
-        if fallback_stop is not None:
-            fallback_id = await self.create_stop_loss_with_retry(
-                position.amount,
-                fallback_stop,
-                current_price,
-                max_retries=1,
-                stop_side=stop_side,
-            )
-            if fallback_id:
-                self._position_manager.set_stop_order(fallback_id, fallback_stop)
-                logger.warning(
-                    f"[止损更新] 兜底止损单创建成功: {fallback_id} (止损价={fallback_stop:.1f})"
-                )
-                return
-
-        logger.critical(
-            "[止损更新] 兜底止损单仍创建失败，持仓当前无交易所止损保护，需人工介入！"
-        )
+        self._position_manager.set_stop_order(stop_order_id, new_stop)
+        logger.info(f"[止损更新] 止损单设置完成: {stop_order_id}")
+        return None
 
     async def create_stop_loss_with_retry(
         self,
