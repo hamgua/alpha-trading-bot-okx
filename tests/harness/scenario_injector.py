@@ -217,30 +217,38 @@ class FailureInjector:
             if not rules:
                 continue
 
-            @functools.wraps(original)
-            async def wrapper(
-                _orig: Any = original,
-                _rules: List[FailureRule] = rules,
-                _method: str = method,
-                *_args: Any,
-                **_kwargs: Any,
+            def _make_wrapper(
+                _orig: Any, _rules: List[FailureRule], _method: str
             ) -> Any:
-                self._call_counts[_method] = self._call_counts.get(_method, 0) + 1
-                call_index = self._call_counts[_method]
-                bound = _bind_args(_orig, _args, _kwargs)
-                for rule in _rules:
-                    if not self._matches(rule, call_index, bound, _kwargs):
-                        continue
-                    # action 若返回可等待对象 (如 wrapped() 协程),
-                    # 必须在此消费; 否则调用方拿到的是未被 await 的
-                    # 协程对象, GC 时报 "coroutine never awaited"
-                    result = self._apply(rule, _orig, _args, _kwargs)
-                    if inspect.isawaitable(result):
-                        result = await result
-                    return result
-                return await _orig(*_args, **_kwargs)
+                # 工厂绑定闭包值 (避免循环晚绑定); wrapper 只收 *_args/**_kwargs:
+                # 旧实现把 _orig/_rules/_method 写成带默认值的位置参数,
+                # 被包装方法以位置参数调用时 (get_trade_bills(symbol, ...)/
+                # get_order_status(order_id, symbol)/cancel_order(order_id, ...))
+                # 会吸收进这三个形参 → 未命中分支 await _orig(*_args) 变成
+                # 调用字符串 → 'str' object is not callable (W4-D6 暴露;
+                # W1-O3b/W2-O4 因 TypeError 降级与注入失败降级同形而掩盖)。
+                @functools.wraps(_orig)
+                async def wrapper(*_args: Any, **_kwargs: Any) -> Any:
+                    self._call_counts[_method] = (
+                        self._call_counts.get(_method, 0) + 1
+                    )
+                    call_index = self._call_counts[_method]
+                    bound = _bind_args(_orig, _args, _kwargs)
+                    for rule in _rules:
+                        if not self._matches(rule, call_index, bound, _kwargs):
+                            continue
+                        # action 若返回可等待对象 (如 wrapped() 协程),
+                        # 必须在此消费; 否则调用方拿到的是未被 await 的
+                        # 协程对象, GC 时报 "coroutine never awaited"
+                        result = self._apply(rule, _orig, _args, _kwargs)
+                        if inspect.isawaitable(result):
+                            result = await result
+                        return result
+                    return await _orig(*_args, **_kwargs)
 
-            setattr(exchange, method, wrapper)
+                return wrapper
+
+            setattr(exchange, method, _make_wrapper(original, rules, method))
             self._installed.append((exchange, method, original))
         return self
 
