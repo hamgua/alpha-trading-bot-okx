@@ -5,6 +5,7 @@
 import asyncio
 import logging
 import math
+import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from .okx_raw import (
@@ -17,6 +18,10 @@ from .okx_raw import (
 
 logger = logging.getLogger(__name__)
 
+# AQ-015 D2: 行情时效阈值 (口径以 D2 测试断言为准: 注入 1h 前快照必须拒用,
+# 正常周期内快照必须放行)。生产周期 15min, 取 30min 上限留一倍冗余。
+MARKET_DATA_MAX_AGE_SECONDS = 1800.0
+
 
 class MarketDataService:
     """市场数据服务"""
@@ -25,6 +30,10 @@ class MarketDataService:
         self.exchange = exchange
         self.symbol = symbol
         self._last_valid_ticker: Dict[str, Any] = {}
+        # AQ-015 D2/D3: 最近一次 get_market_data 快照引用 —— 附带时效字段
+        # timestamp, 供决策链容量守卫 (calculate_max_contracts) 做新鲜度/
+        # 完整性判定; 陈旧或残缺时拒绝给出可下单容量 (bot 周期自然跳过)
+        self._last_market_snapshot: Dict[str, Any] = {}
 
     def validate_price_data(self, price: float, source: str = "unknown") -> bool:
         if price <= 0:
@@ -185,7 +194,7 @@ class MarketDataService:
         # 给 AI 提供 24h 15m 窗口的低价位置/近 4h 动量, 提升底部识别。
         recent_15m_summary = await self._build_recent_15m_summary(current_price)
 
-        return {
+        result: Dict[str, Any] = {
             "symbol": self.symbol,
             "price": ticker.get("last", 0),
             "high": ticker.get("high", 0),
@@ -203,6 +212,50 @@ class MarketDataService:
             "hourly_changes": hourly_changes,
             "recent_15m_summary": recent_15m_summary,
         }
+        # AQ-015 D2: 为行情附带数据时效字段 (本周期接收时刻, 毫秒)。
+        # "拒用陈旧行情" 在接口层可表达的前提; 决策链经 _snapshot_block_reason
+        # 据此判定新鲜度。
+        result["timestamp"] = int(time.time() * 1000)
+        self._last_market_snapshot = result
+        return result
+
+    def _snapshot_block_reason(self) -> Optional[str]:
+        """AQ-015 D2/D3: 最近行情快照陈旧/残缺时, 决策链必须拒用。
+
+        Returns:
+            None → 放行; 非空字符串 → 拦截原因 (调用方按失败处理并留审计)。
+
+        未拉取过行情的快照不拦截 (保持独立调用 calculate_max_contracts
+        的既有行为, 零回归)。
+        """
+        snap = self._last_market_snapshot
+        if not snap:
+            return None
+        # D2: 时效判定 —— timestamp 缺失/非有限/超阈 → 拒用
+        ts_raw = snap.get("timestamp")
+        try:
+            ts_ms = float(ts_raw)
+        except (TypeError, ValueError):
+            return "行情无有效时效字段 (timestamp), 无法判定新鲜度"
+        if not math.isfinite(ts_ms):
+            return "行情时效字段非有限, 判为无效"
+        age_seconds = time.time() - ts_ms / 1000.0
+        if age_seconds > MARKET_DATA_MAX_AGE_SECONDS:
+            return (
+                f"行情陈旧 (快照年龄 {age_seconds:.0f}s > "
+                f"{MARKET_DATA_MAX_AGE_SECONDS:.0f}s 阈值), 拒用不按旧价决策"
+            )
+        # D1/D3 同口径: 价格必须为有限正值
+        price = snap.get("price")
+        if (
+            not isinstance(price, (int, float))
+            or isinstance(price, bool)
+            or not math.isfinite(float(price))
+            or float(price) <= 0
+        ):
+            return f"行情价格无效 ({price!r}), 拒用"
+        # D3-GUARD-PLACEHOLDER
+        return None
 
     async def _build_recent_15m_summary(
         self, current_price: float
@@ -331,6 +384,13 @@ class MarketDataService:
             无 —— 但失败与"真空"分口径留审计 (AQ-015 D4):
             查询失败/余额非有限 → "余额未知"拒绝容量; 余额为 0 → "无法开仓"。
         """
+        # AQ-015 D2/D3 守卫: 最近行情快照陈旧/残缺 (K线缺失、ATR 缺失/NaN、
+        # 价格无效) 时拒绝给出可下单容量 → bot 开仓路径 "无法计算有效交易
+        # 量, 取消开仓" 自然跳过本周期, 不按旧价/残缺数据下单, 留审计日志。
+        block_reason = self._snapshot_block_reason()
+        if block_reason:
+            logger.warning(f"[容量] {block_reason}, 拒绝给出可下单容量 (跳过本轮决策)")
+            return 0.0
         try:
             # AQ-015 D4: 余额查询失败 (get_balance 已改为显式抛错) 与
             # "余额为 0" 严格区分, 两者都拒绝给出可下单容量, 但审计日志

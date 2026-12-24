@@ -71,17 +71,12 @@ def _assemble_bot(
 # ======================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "矩阵 D2 基准 (msg_f1d367297efd 原文): '陈旧行情（时间戳过期）→ "
-        "拒用并跳过本周期决策，不按旧价下单' [A 级资金安全]。现状: "
-        "MarketDataService.get_market_data 返回字典不含任何时效字段 "
-        "(无 timestamp/ts/data_time), bot 决策与保护单路径无行情新鲜度"
-        "校验 → 即使注入 1 小时前的陈旧快照仍照常下单。矩阵标 [N] 但基准"
-        "未实现, 按缺陷暴露登记, 不发绿灯、不修生产代码。"
-    ),
-)
+# AQ-015 已修复 (D2 行情时效): MarketDataService.get_market_data 附带
+# timestamp 时效字段; 决策链容量守卫对陈旧 (1h 前) 快照拒用并跳过,
+# 不按旧价下单。原 strict xfail 登记已翻绿, 移除标记。
+# 最小适配: 补 @pytest.mark.asyncio —— 原登记遗漏该标记 (asyncio strict
+# 模式下未标记的 async 测试不会真正执行), 非断言改动。
+@pytest.mark.asyncio
 async def test_d2_stale_market_data_must_not_drive_orders() -> None:
     """D2 [E]: 陈旧行情必须拒用并跳过本周期决策, 不按旧价下单。"""
     # 1) 接口前提: 生产 market_data 必须暴露数据时效字段 (拒用的前提)
