@@ -13,9 +13,9 @@
     WARNING "平仓未确认" + 估算口径落库 (reason=manual_close, 入场价),
     且下一周期对账不产生第二条 (不双记)。
 - D5 首查空冻结: 持仓查询首查返回空 → 期望不清本地、不撤保护单。
-  当前生产代码 (bot.py 周期对账用裸 get_position, 无首查空+验证语义,
-  单次瞬时空响应即清本地) 不满足该断言 → xfail, 对应 AQ-009#2 缺陷。
-  本测试按任务书要求不修改生产代码迁就。
+  AQ-015 B2 ①b 已翻绿: 周期对账接入验证链 (首查空+追加验证, 确认
+  无仓才清理), 原 strict xfail 移除; 断言 7 收窄口径与历史执行状态
+  注记见该测试翻绿注记。
 
 全部场景跑在 tests/harness 装置上: 真实 TradingBot + FakeExchange +
 FakeClock + SyntheticMarket + FailureInjector, 不触网、不读 .env。
@@ -282,15 +282,23 @@ async def test_o3_lost_receipt_degrades_to_estimate_without_double_count() -> (
 # ======================================================================
 
 
+# AQ-015 B2 ①b 已翻绿 (AQ-009#2 首查空冻结): 周期对账/启动对账接入
+# _verify_empty_position 验证链 (get_position_with_retry +
+# last_query_failed), 首查空且本地有仓 → 追加验证, 查询成功且确认
+# 无仓才清理。原 strict xfail 移除。
+#
+# 历史执行状态注记 (总控条件3): 本测试断言 5-7 (本地保留/无清理
+# WARNING/保护单原封不动) 在修复前从未被实际执行过 —— 修复前测试在
+# 断言 4 (local_has_position) 即失败, pytest 遇首个失败即中止; 本次
+# 翻绿为断言 5-7 的首次实际运行, 供质量验收知悉。
+#
+# 断言 7 收窄口径 (总控批准选项 A, msg_601fd4f0dc4b): "冻结路径不撤
+# 保护单"为本断言原意, 收窄到冻结周期内 (前 cycles[1].writes_count
+# 笔) 写操作; 周期 3 为冻结解除后的干净对账周期, 其 cancel_algo_order
+# 属持仓保留且浮盈达保本线后的合法追踪止损换单, 不在本断言范围。
+# 断言 1-6 与 3 周期时长原样保留; 并补强验证换单本身合法 (撤单必有
+# 对应 create_stop_loss 重建, 保护恢复在挂)。
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-009#2: bot 周期对账用裸 get_position, 无首查空+二次验证语义, "
-        "单次瞬时空响应即清本地持仓并留下孤儿保护单。修复前该断言不成立, "
-        "按任务书要求 xfail 且不修改生产代码迁就。"
-    ),
-)
 async def test_d5_first_empty_position_query_must_freeze_local_state() -> None:
     """D5: 持仓首查空(瞬时) → 期望不清本地、不撤保护单。"""
     market = _market([("up", 124)])
@@ -338,4 +346,20 @@ async def test_d5_first_empty_position_query_must_freeze_local_state() -> None:
 
     # 期望行为: 保护单原封不动 (不撤、仍挂出)
     assert exchange.live_algos(), "首查空冻结路径不得撤除保护单"
-    assert [w for w in exchange.writes if w.op == "cancel_algo_order"] == []
+    # 断言 7 (收窄到冻结周期内, 理由见上方翻绿注记): 冻结路径不撤保护单
+    freeze_writes = exchange.writes[: result.cycles[1].writes_count]
+    assert [w for w in freeze_writes if w.op == "cancel_algo_order"] == [], (
+        "首查空冻结路径不得撤除保护单"
+    )
+    # 翻绿补强 (总控条件2): 冻结解除后的追踪换单必须合法 —— 周期 3 有
+    # 撤单写且必有对应 create_stop_loss 重建 (⑧ 新验后撤旧顺序下重建
+    # 可先于撤单, 以配对计数 + 保护恢复在挂为准), 而不只是豁免
+    post_freeze_writes = exchange.writes[result.cycles[1].writes_count :]
+    post_cancels = [w for w in post_freeze_writes if w.op == "cancel_algo_order"]
+    post_stop_creates = [
+        w for w in post_freeze_writes if w.op == "create_stop_loss"
+    ]
+    assert post_cancels, "冻结解除后周期 3 追踪换单应有撤单写"
+    assert len(post_stop_creates) >= len(post_cancels), (
+        "追踪换单撤单必有对应 create_stop_loss 重建 (保护恢复在挂)"
+    )
