@@ -254,7 +254,21 @@ class MarketDataService:
             or float(price) <= 0
         ):
             return f"行情价格无效 ({price!r}), 拒用"
-        # D3-GUARD-PLACEHOLDER
+        # D3: K线/指标缺失 fail-closed —— technical 为空 (K线不足/计算失败)
+        # 不得以 rsi=50/atr=0 等默认值冒充有效数据继续决策
+        technical = snap.get("technical") or {}
+        if not technical:
+            return "K线指标缺失 (K线不足或计算失败), 不得以默认指标开仓"
+        atr = technical.get("atr_percent")
+        if atr is None:
+            return "ATR (atr_percent) 缺失, 不得以默认 0 波动放行高波动门禁"
+        if (
+            not isinstance(atr, (int, float))
+            or isinstance(atr, bool)
+            or not math.isfinite(float(atr))
+            or float(atr) < 0
+        ):
+            return f"ATR (atr_percent) 非有限/为负 ({atr!r}), 拒用"
         return None
 
     async def _build_recent_15m_summary(
