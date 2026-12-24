@@ -27,6 +27,8 @@ from alpha_trading_bot.config.thresholds import (
     ADAPTIVE_BUY_RELIEF_MIN_BUY_CONFIDENCE,
     ADAPTIVE_BUY_RELIEF_MAX_HOLD_CONFIDENCE,
     EXTREME_OVERSOLD_RSI_MAX,
+    ADAPTIVE_FLIP_TREND_ALIGNMENT_ENABLED,
+    ADAPTIVE_FLIP_MAX_DAILY_DECLINE,
     SIGNAL_DISCOUNT_FLOOR,
     TECHNICAL_FLIP_CONFIDENCE_CAP,
 )
@@ -168,6 +170,71 @@ class AISignalIntegrator:
 
         # RiskRewardCalculator - 风险收益比计算器
         self.risk_reward_calculator = RiskRewardCalculator()
+
+    def _flip_trend_alignment_block(
+        self,
+        market_data: Dict[str, Any],
+        structure_result: Optional[MarketStructureResult],
+    ) -> Optional[str]:
+        """AQ-012A: 技术翻转 (HOLD→BUY) 的趋势对齐门禁。
+
+        2026-12-21 19:33 事故: 24h -3.24% 下跌日, trend_confirmation 以
+        2/3 条件通过 (失败项恰为 trend_up) 翻转出 BUY, 结构侧已降级方向
+        为 none 仍全仓开多亏损。设计参照 short_entry_max_daily_change
+        逆势门禁 (默认值 + 可调阈值 + 可关闭)。
+
+        拦截条件 (任一命中 → 返回拦截原因, 禁止翻转为 BUY):
+        1. 24h 涨跌 < -ADAPTIVE_FLIP_MAX_DAILY_DECLINE (默认 0.0 →
+           任何负涨跌拦截; change_percent 缺失/为 0 视为未知, 不拦截)
+        2. 市场结构方向为 short (与开多直接冲突)
+        3. 市场结构方向因 HTF/24h 冲突被降级为 none (htf_note 非空)
+
+        Args:
+            market_data: 当前周期市场数据 (需含 change_percent 才启用子门禁 1)。
+                数据同源 (AQ-012A 评审要求): 直接读 market_data["change_percent"],
+                与 AI prompt 内嵌值 (prompt_builder change_24h_pct)、结构分析
+                24h 一致性门槛、bot 逆势门禁读同一字段, 无判定分裂。
+            structure_result: 本周期市场结构分析结果 (步骤 0.8), 可为 None
+
+        Returns:
+            Optional[str]: 拦截原因; None 表示趋势对齐、允许翻转。
+            数据缺失/异常时 fail-open (返回 None 并告警), 与本集成器
+            其余阶段的容错思路一致。
+        """
+        try:
+            try:
+                change_percent = float(market_data.get("change_percent", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                change_percent = 0.0
+
+            # 子门禁 1: 24h 逆势拦截 (参照 short_entry_max_daily_change 设计)
+            if change_percent != 0 and change_percent < -abs(
+                ADAPTIVE_FLIP_MAX_DAILY_DECLINE
+            ):
+                return (
+                    f"24h 涨跌 {change_percent:+.2f}% 与开多方向冲突, "
+                    f"禁止技术翻转为 BUY (趋势对齐门禁 AQ-012A)"
+                )
+
+            # 子门禁 2/3: 市场结构方向冲突 (结构分析已在步骤 0.8 完成)
+            if structure_result is not None:
+                direction = structure_result.suggested_direction
+                note = getattr(structure_result, "htf_note", "") or ""
+                if direction == "short":
+                    return (
+                        "市场结构建议做空方向, 与开多冲突, "
+                        "禁止技术翻转为 BUY (趋势对齐门禁 AQ-012A)"
+                        + (f": {note}" if note else "")
+                    )
+                if direction == "none" and note:
+                    return (
+                        f"市场结构方向因冲突降级为 none ({note}), "
+                        f"禁止技术翻转为 BUY (趋势对齐门禁 AQ-012A)"
+                    )
+            return None
+        except Exception as e:
+            logger.warning(f"[趋势对齐门禁] 检查异常, 放行翻转: {e}")
+            return None
 
     def process(
         self,
@@ -512,6 +579,54 @@ class AISignalIntegrator:
                         )
                     )
 
+        # ===== 0.8. 市场结构分析 (AQ-012A: 从原 1.5 提前) =====
+        # 2026-12-21 19:33 亏损回放 (AQ-012A): 市场结构已识别 "long 建议与
+        # 24h 趋势冲突" 并降级方向为 none / 仓位系数 0.00, 但结构分析
+        # (原步骤 1.5) 在 AdaptiveBuy 翻转段 (步骤 1) 之后执行, 翻转决策
+        # 看不到本周期结构方向, 仍逆势全仓开多。分析本身是 market_data
+        # 的纯函数, 提前执行零行为变化; R/R 过滤仍在原位置消费
+        # structure_result。
+        structure_result: Optional[MarketStructureResult] = None
+        try:
+            price_history = market_data.get("price_history", [])
+            current_price = market_data.get("price", 0)
+            technical = market_data.get("technical", {})
+            atr_percent = technical.get("atr_percent", 0)
+
+            if price_history and current_price > 0:
+                structure_result = self.market_structure_analyzer.analyze(
+                    price_history=price_history,
+                    current_price=current_price,
+                    atr_percent=atr_percent,
+                    # 2026-11-25: 24h/4h 一致性门槛 (防阴跌中逆势抄底);
+                    # 0/缺失 → 门槛不启用 (零回归)
+                    change_percent=float(market_data.get("change_percent", 0.0) or 0.0),
+                )
+                result.market_structure_result = structure_result
+
+                # 将市场结构信息附加到 market_data 供决策引擎使用
+                # （注意：必须操作原始 market_data 引用，确保外部可见）
+                market_data["market_structure"] = structure_result.structure
+                market_data["market_structure_htf"] = getattr(
+                    structure_result, "htf_structure", "unknown"
+                )
+                market_data["market_structure_htf_note"] = getattr(
+                    structure_result, "htf_note", ""
+                )
+                market_data["market_structure_direction"] = (
+                    structure_result.suggested_direction
+                )
+                market_data["risk_reward_ratio"] = structure_result.risk_reward_ratio
+                market_data["nearest_support"] = structure_result.nearest_support
+                market_data["nearest_resistance"] = structure_result.nearest_resistance
+                market_data["position_size_factor"] = (
+                    structure_result.position_size_factor
+                )
+        except Exception as e:
+            logger.warning(
+                f"市场结构分析失败: {e}, 位置: {traceback.format_exc(limit=3)}"
+            )
+
         # 1. AdaptiveBuyCondition
         # 1. AdaptiveBuyCondition
         if self.adaptive_buy and self.config.enable_adaptive_buy:
@@ -608,6 +723,27 @@ class AISignalIntegrator:
                                 f"{strong_mode_note}"
                             )
 
+                    # 2026-12-21 19:33 亏损回放 (AQ-012A): 技术翻转趋势对齐
+                    # 门禁——24h 下跌日 / 市场结构与开多冲突时禁止 HOLD→BUY
+                    # 翻转。选 (a) 直接禁止而非 (b) 降低置信度封顶:
+                    # 翻转封顶 0.65 与开仓门禁 0.65 相等、贴线必过, 封顶方案
+                    # 已被本案例证明拦不住逆势翻转 (73.33% 翻转后经折扣仍
+                    # 压线过门禁开多); 直接禁止把裁决权交回 AI 原信号与既有
+                    # 门禁, 与翻转守卫的设计思路一致。门禁可配置关闭
+                    # (ADAPTIVE_FLIP_TREND_ALIGNMENT_ENABLED=false)。
+                    # 极端超卖豁免: RSI(1h) ≤ EXTREME_OVERSOLD_RSI_MAX 且
+                    # oversold_rebound 拄底通道保留翻转 (自带 1h 动量守卫/
+                    # 每日上限/半仓兜底, 与上方极端超卖豁免同口径)。
+                    if allow_flip and ADAPTIVE_FLIP_TREND_ALIGNMENT_ENABLED:
+                        trend_block_reason = self._flip_trend_alignment_block(
+                            market_data, structure_result
+                        )
+                        if trend_block_reason and not (
+                            extreme_oversold and buy_result.mode == "oversold_rebound"
+                        ):
+                            allow_flip = False
+                            flip_block_reason = trend_block_reason
+
                     if allow_flip:
                         # 检查是否在持续下跌趋势中，如果是则谨慎对待
                         if (
@@ -660,42 +796,12 @@ class AISignalIntegrator:
                     f"AdaptiveBuyCondition处理失败: {e}, 位置: {traceback.format_exc(limit=3)}"
                 )
 
-        # 1.5. 市场结构分析 + 风险收益比过滤（新增）
+        # 1.5. 风险收益比过滤（结构分析已提前至步骤 0.8, AQ-012A）
         try:
-            price_history = market_data.get("price_history", [])
-            current_price = market_data.get("price", 0)
-            technical = market_data.get("technical", {})
-            atr_percent = technical.get("atr_percent", 0)
-
-            if price_history and current_price > 0:
-                structure_result = self.market_structure_analyzer.analyze(
-                    price_history=price_history,
-                    current_price=current_price,
-                    atr_percent=atr_percent,
-                    # 2026-11-25: 24h/4h 一致性门槛 (防阴跌中逆势抄底);
-                    # 0/缺失 → 门槛不启用 (零回归)
-                    change_percent=float(market_data.get("change_percent", 0.0) or 0.0),
-                )
-                result.market_structure_result = structure_result
-
-                # 将市场结构信息附加到 market_data 供决策引擎使用
-                # （注意：必须操作原始 market_data 引用，确保外部可见）
-                market_data["market_structure"] = structure_result.structure
-                market_data["market_structure_htf"] = getattr(
-                    structure_result, "htf_structure", "unknown"
-                )
-                market_data["market_structure_htf_note"] = getattr(
-                    structure_result, "htf_note", ""
-                )
-                market_data["market_structure_direction"] = (
-                    structure_result.suggested_direction
-                )
-                market_data["risk_reward_ratio"] = structure_result.risk_reward_ratio
-                market_data["nearest_support"] = structure_result.nearest_support
-                market_data["nearest_resistance"] = structure_result.nearest_resistance
-                market_data["position_size_factor"] = (
-                    structure_result.position_size_factor
-                )
+            if structure_result is not None:
+                technical = market_data.get("technical", {})
+                current_price = market_data.get("price", 0)
+                atr_percent = technical.get("atr_percent", 0)
                 short_rr_result = self.risk_reward_calculator.calculate_for_short(
                     current_price=current_price,
                     support=structure_result.nearest_support,

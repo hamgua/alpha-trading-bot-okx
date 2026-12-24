@@ -913,6 +913,41 @@ ADAPTIVE_BUY_RELIEF_MAX_HOLD_CONFIDENCE = float(
     os.getenv("ADAPTIVE_BUY_RELIEF_MAX_HOLD_CONFIDENCE", "0.65")
 )
 
+# 2026-12-21 19:33 亏损回放 (AQ-012A): 技术翻转趋势对齐门禁。
+# 事故: 24h 跌幅 -3.24% 的下跌日, AI HOLD 58% 经 trend_confirmation
+# 技术翻转 (置信度 73.33%, 3 条件通过 2 个、失败项恰为 trend_up) 翻为
+# BUY; 市场结构侧已识别 "long 建议与 24h 趋势冲突" 并降级方向为 none /
+# 仓位系数 0.00, 但翻转路径不参考结构方向, 以模式系数 1.00 全仓开多,
+# -0.59% 亏损离场。技术翻转封顶 TECHNICAL_FLIP_CONFIDENCE_CAP=0.65 与
+# 开仓门禁 min_confidence_open=0.65 相等, 贴线必过——仅靠置信度封顶
+# 无法拦截此类逆势翻转, 故在翻转判定处直接设趋势对齐门禁。
+# 设计参照 short_entry_max_daily_change (config/models.py) 逆势门禁:
+# 默认值 + env 覆盖 + 可调阈值放宽; 区别在默认启用且语义为 "禁止"。
+# 门禁语义 (引用方: ai/integrator.py 翻转段):
+#   - ADAPTIVE_FLIP_TREND_ALIGNMENT_ENABLED=false 整体关闭 (默认启用)
+#   - 24h 涨跌 < -ADAPTIVE_FLIP_MAX_DAILY_DECLINE → 禁止翻转为 BUY
+#     (change_percent 缺失/为 0 视为未知, 不启用该子门禁, 零回归)
+#   - 市场结构方向为 short, 或因冲突降级为 none → 禁止翻转为 BUY
+#   - 极端超卖豁免: RSI(1h) <= EXTREME_OVERSOLD_RSI_MAX 且
+#     oversold_rebound 抄底通道仍允许翻转 (自带 1h 动量守卫/每日上限/
+#     半仓兜底, 与翻转守卫的极端超卖豁免同口径)
+# SHORT 侧对称性说明 (不在本门禁范围, 理由):
+#   SHORT 翻转 (integrator 步骤 0.6) 自身要求 trend_direction==down +
+#   强度≥0.25 + 短期跌幅/持续下跌 + RSI<55, 与 "24h 上涨" 场景互斥;
+#   且 "24h 上涨逆势做空" 已有三层既有门禁: short_entry_max_daily_change
+#   (bot.py 执行门禁, 默认 +1.5% 拦截)、decision_engine 同名门禁、市场
+#   结构 24h/4h 一致性门槛 (≥+3.0% 时 short 建议降级 none → 不享受
+#   R/R 放宽)。高潮做空独立通道要求 24h 高点区+超买, 与本门禁同向。
+ADAPTIVE_FLIP_TREND_ALIGNMENT_ENABLED = (
+    os.getenv("ADAPTIVE_FLIP_TREND_ALIGNMENT_ENABLED", "true").lower() == "true"
+)
+# 允许的最大 24h 跌幅 (%): 24h 涨跌 < -该值 时禁止技术翻转为 BUY。
+# 默认 0.0 = 任何 24h 负涨跌均禁止 (12-21 案例 -3.24% 被拦);
+# 调大 (如 1.0) 可放宽为仅禁止跌幅深于 -1% 的翻转。
+ADAPTIVE_FLIP_MAX_DAILY_DECLINE = float(
+    os.getenv("ADAPTIVE_FLIP_MAX_DAILY_DECLINE", "0.0")
+)
+
 # 技术翻转信号置信度上限（默认 0.65）
 # 2026-11-24 13:43 回放: AI 原始 HOLD 55%, 技术翻转 BUY 后经
 # high_price_buy_optimizer 固定 "+15% 严重超卖" 规则加成 → 61.8%,
