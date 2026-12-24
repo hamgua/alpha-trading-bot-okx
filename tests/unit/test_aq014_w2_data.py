@@ -35,16 +35,9 @@ SYMBOL = "BTC/USDT:USDT"
 # ======================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AQ-009#2 (缺陷描述原文): 'exchange/okx_raw.py:29–46 缺 code 默认成功、"
-        "坏数归零、非有限可穿透'。期望反转 (验收节): 'NaN、缺价或未决冲突冻结"
-        "新增/清理/结算'。现状: ensure_okx_success 对缺 code 响应默认按成功放行 "
-        "(response.get('code','0')); to_float 对坏数静默归零 (default=0.0)、对 "
-        "NaN 原样穿透。缺陷暴露, 不发绿灯、不修生产代码。"
-    ),
-)
+# AQ-015 已修复 (okx_raw 解析守卫): ensure_okx_success 缺 code/条目 sCode 非 0
+# 显式抛错; to_float 坏数返回 None (可判别失败)、NaN/inf 不穿透。
+# 原 strict xfail 登记 (AQ-009#2 缺陷暴露) 已翻绿, 移除标记。
 def test_d1_okx_raw_must_reject_missing_code_and_non_finite() -> None:
     """D1 [E]: 解析层必须拒绝缺 code 响应、坏数归零与非有限穿透。"""
     # 1) 缺 code 的响应不得默认按成功放行 (应视为不可信 → raise)
