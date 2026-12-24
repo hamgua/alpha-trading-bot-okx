@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import inspect
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -163,6 +164,41 @@ class TradingBot:
             logger.error(f"初始化失败: {e}")
             return False
 
+    async def _verify_empty_position(
+        self,
+    ) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """AQ-015 ①b: 持仓首查空后的追加验证 (AQ-009#2/D5)。
+
+        用带验证语义的查询链复核"无仓"结论: 优先
+        ExchangeClient.get_position_with_retry (状态变化时额外验证 +
+        _last_query_failed 失败标记, 验证多次不一致以 API 为准);
+        替身/旧式客户端无该链时裸复查一次兜底。
+
+        Returns:
+            (position_data, query_failed):
+            - (仓位, False): 验证确认有仓 (首查空为瞬时抖动)
+            - (None, False): 查询成功且确认无仓 (调用方可安全清理本地)
+            - (None, True): 验证链异常/查询失败 (必须保留本地状态)
+        """
+        verifier = getattr(self._exchange, "get_position_with_retry", None)
+        if inspect.iscoroutinefunction(verifier):
+            try:
+                verified = await verifier()
+            except Exception as e:
+                logger.warning(f"[持仓对账] 首查空追加验证查询异常: {e}")
+                return None, True
+            if verified is not None:
+                return verified, False
+            if getattr(self._exchange, "last_query_failed", False):
+                return None, True
+            return None, False
+        # 无验证链的客户端 → 裸复查一次兜底 (异常即保留本地)
+        try:
+            return await self._exchange.get_position(), False
+        except Exception as e:
+            logger.warning(f"[持仓对账] 首查空复查异常: {e}")
+            return None, True
+
     async def _check_stop_order_recovery(self) -> None:
         """检查并恢复止损单"""
         # 从交易所获取最新持仓状态
@@ -176,6 +212,16 @@ class TradingBot:
 
         # 检查是否需要恢复止损单
         if not self.position_manager.has_position():
+            # AQ-015 ①b (AQ-009#2): 首查空 ≠ 无仓 —— 孤儿单清理前追加验证,
+            # 瞬时空响应不得撤除真实保护单; 验证异常/不足 → 跳过清理留审计,
+            # 查询成功且确认无仓才清理 (与周期对账同一验证链)。
+            verified_data, verify_failed = await self._verify_empty_position()
+            if verify_failed or verified_data is not None:
+                logger.warning(
+                    "[止损恢复] 持仓首查空但验证未确认无仓，跳过孤儿单清理，"
+                    "等待下一次启动对账重试"
+                )
+                return
             # P0 fix: 无持仓时交易所侧若仍有残留保护单, 必然是孤儿单
             # (平仓后取消失败/崩溃遗留), 后续触发可能反向开仓 → 统一清理
             await self._cleanup_orphan_algo_orders()
@@ -459,6 +505,11 @@ class TradingBot:
                 logger.warning("[决策日志] 回填失败（周期不受影响）: %s", e)
 
         # 3. 检查当前持仓状态
+        # AQ-015 ①b (AQ-009#2/D5): 首查空 ≠ 无仓 —— 交易所可能瞬时一致性抖动。
+        # 首查空且本地有仓 → 追加验证链 (ExchangeClient.get_position_with_retry
+        # + last_query_failed, 与 account_service._last_query_failed 语义对齐):
+        # 验证确认有仓 → 按有仓继续; 验证异常/不足 → 保留本地状态、不清缓存、
+        # 不撤保护单、本轮跳过清理并留审计; 查询成功且确认无仓 → 才清理。
         try:
             position_data = await self._exchange.get_position()
             api_query_failed = False
@@ -466,6 +517,24 @@ class TradingBot:
             logger.error(f"[持仓状态] 获取持仓失败: {e}")
             position_data = None
             api_query_failed = True
+
+        if (
+            position_data is None
+            and not api_query_failed
+            and self.position_manager.has_position()
+        ):
+            position_data, verify_failed = await self._verify_empty_position()
+            if verify_failed:
+                api_query_failed = True
+                logger.warning(
+                    "[持仓对账] 首查空但追加验证失败，保留本地持仓状态不清理、"
+                    "不撤保护单，等待下一周期重试"
+                )
+            elif position_data is not None:
+                logger.info(
+                    "[持仓对账] 首查空为瞬时抖动，验证确认持仓仍在，按有仓继续"
+                )
+
         if position_data:
             self.position_manager.update_from_exchange(position_data)
         elif api_query_failed:
