@@ -553,7 +553,14 @@ class AdaptiveTradingBot:
                 logger.info("[持仓] 无持仓")
 
             # 8. 风险状态评估
-            risk_state = self.risk_manager.assess_risk(market_data, position_data)
+            # AQ-015 B5 (AQ-010 P0-2): 注入日盈亏口径 —— position_data 来自
+            # OKX 持仓查询无 daily_pnl_percent 字段, 原实现回撤恒 0;
+            # 从 performance_tracker 当日已平仓盈亏取数注入 (小数口径)。
+            risk_position_data = dict(position_data)
+            risk_position_data.setdefault(
+                "daily_pnl_percent", self._get_daily_closed_pnl_percent()
+            )
+            risk_state = self.risk_manager.assess_risk(market_data, risk_position_data)
             logger.info(
                 f"[风险] 等级: {risk_state.risk_level.value}, "
                 f"回撤: {risk_state.current_drawdown:.2%}, "
@@ -923,6 +930,11 @@ class AdaptiveTradingBot:
                 self._last_close_pnl_percent = float(closed.pnl_percent)
                 self._last_close_was_profitable = self._last_close_pnl_percent > 0
                 self._update_strategy_weights(closed)
+                # AQ-015 B5 (AQ-010 P0-2): 熔断接线 —— 持仓消失补记的真实
+                # 盈亏嗂入风控委托链 record_trade_result (小数口径)
+                self._feed_trade_result_to_risk_manager(
+                    self._last_close_pnl_percent
+                )
                 logger.info(
                     "[学习] 平仓补记成功: side=%s close_type=%s quality=%s pnl=%.4f%%",
                     close_info.get("side"),
@@ -934,6 +946,53 @@ class AdaptiveTradingBot:
                 logger.warning("[学习] 无待平仓记录可补记(可能已记录或未开仓)")
         except Exception as e:
             logger.warning(f"[学习] 平仓补记失败(不影响冷却主流程): {e}")
+
+    def _feed_trade_result_to_risk_manager(self, pnl_percent: float) -> None:
+        """AQ-015 B5 (AQ-010 P0-2): 把真实平仓盈亏嗂入熔断链路。
+
+        口径: 小数 (-0.04 即 -4%), 与 performance_tracker.close_trade 的
+        pnl_percent 一致 (AQ-011 对齐: 百分数口径 -4.0 与小数口径 -0.04
+        不可混用, 以 R8 断言口径为准); 嗂入失败不影响主流程。
+
+        Args:
+            pnl_percent: 已对账的真实平仓收益率 (小数)
+        """
+        try:
+            self.risk_manager.record_trade_result(
+                {
+                    "pnl_percent": pnl_percent,
+                    "outcome": "loss" if pnl_percent < 0 else "win",
+                }
+            )
+            logger.info(
+                f"[熔断] 已嗂入交易结果至风控链路: pnl={pnl_percent:.4f}"
+            )
+        except Exception as e:
+            logger.warning(f"[熔断] 嗂入交易结果失败 (不影响主流程): {e}")
+
+    def _get_daily_closed_pnl_percent(self) -> float:
+        """AQ-015 B5: 当日已实现收益率 (performance_tracker 当日平仓求和)。
+
+        从 performance_tracker 的平仓记录取数 (UTC 日界), 无当日记录时
+        返回 0.0; 口径为小数 (与 TradeRecord.pnl_percent 一致)。供
+        assess_risk 的 daily_pnl_percent 输入注入, 使风险日志回撤不再恒 0。
+
+        Returns:
+            当日已平仓收益率之和 (小数)
+        """
+        try:
+            today = datetime.now(timezone.utc).date()
+            total = 0.0
+            for trade in self.performance_tracker._trades:  # noqa: SLF001
+                if not trade.exit_time or trade.pnl_percent is None:
+                    continue
+                exit_date = datetime.fromisoformat(trade.exit_time).date()
+                if exit_date == today:
+                    total += float(trade.pnl_percent)
+            return total
+        except Exception as e:
+            logger.warning(f"[熔断] 日盈亏取数失败 (降级为 0): {e}")
+            return 0.0
 
     def _find_close_algo_history(self, history: Any) -> Optional[Dict[str, Any]]:
         """从算法单历史中找到最近一次止损/止盈触发记录。"""
@@ -1364,6 +1423,11 @@ class AdaptiveTradingBot:
                 if closed_trade.pnl_percent is not None:
                     self._last_close_pnl_percent = float(closed_trade.pnl_percent)
                     self._last_close_was_profitable = self._last_close_pnl_percent > 0
+                    # AQ-015 B5 (AQ-010 P0-2): 熔断接线 —— 信号平仓落库的
+                    # 真实盈亏嗂入风控委托链 record_trade_result (小数口径)
+                    self._feed_trade_result_to_risk_manager(
+                        self._last_close_pnl_percent
+                    )
                 self._update_strategy_weights(closed_trade)
                 logger.info(
                     f"[学习] 平仓完成: 结果={closed_trade.outcome.value}, "
