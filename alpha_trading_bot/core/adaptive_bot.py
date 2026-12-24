@@ -931,7 +931,7 @@ class AdaptiveTradingBot:
                 self._last_close_was_profitable = self._last_close_pnl_percent > 0
                 self._update_strategy_weights(closed)
                 # AQ-015 B5 (AQ-010 P0-2): 熔断接线 —— 持仓消失补记的真实
-                # 盈亏嗂入风控委托链 record_trade_result (小数口径)
+                # 盈亏喂入风控委托链 record_trade_result (小数口径)
                 self._feed_trade_result_to_risk_manager(
                     self._last_close_pnl_percent
                 )
@@ -948,11 +948,11 @@ class AdaptiveTradingBot:
             logger.warning(f"[学习] 平仓补记失败(不影响冷却主流程): {e}")
 
     def _feed_trade_result_to_risk_manager(self, pnl_percent: float) -> None:
-        """AQ-015 B5 (AQ-010 P0-2): 把真实平仓盈亏嗂入熔断链路。
+        """AQ-015 B5 (AQ-010 P0-2): 把真实平仓盈亏喂入熔断链路。
 
         口径: 小数 (-0.04 即 -4%), 与 performance_tracker.close_trade 的
         pnl_percent 一致 (AQ-011 对齐: 百分数口径 -4.0 与小数口径 -0.04
-        不可混用, 以 R8 断言口径为准); 嗂入失败不影响主流程。
+        不可混用, 以 R8 断言口径为准); 喂入失败不影响主流程。
 
         Args:
             pnl_percent: 已对账的真实平仓收益率 (小数)
@@ -965,10 +965,10 @@ class AdaptiveTradingBot:
                 }
             )
             logger.info(
-                f"[熔断] 已嗂入交易结果至风控链路: pnl={pnl_percent:.4f}"
+                f"[熔断] 已喂入交易结果至风控链路: pnl={pnl_percent:.4f}"
             )
         except Exception as e:
-            logger.warning(f"[熔断] 嗂入交易结果失败 (不影响主流程): {e}")
+            logger.warning(f"[熔断] 喂入交易结果失败 (不影响主流程): {e}")
 
     def _get_daily_closed_pnl_percent(self) -> float:
         """AQ-015 B5: 当日已实现收益率 (performance_tracker 当日平仓求和)。
@@ -1424,7 +1424,7 @@ class AdaptiveTradingBot:
                     self._last_close_pnl_percent = float(closed_trade.pnl_percent)
                     self._last_close_was_profitable = self._last_close_pnl_percent > 0
                     # AQ-015 B5 (AQ-010 P0-2): 熔断接线 —— 信号平仓落库的
-                    # 真实盈亏嗂入风控委托链 record_trade_result (小数口径)
+                    # 真实盈亏喂入风控委托链 record_trade_result (小数口径)
                     self._feed_trade_result_to_risk_manager(
                         self._last_close_pnl_percent
                     )

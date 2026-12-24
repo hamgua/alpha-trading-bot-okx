@@ -354,6 +354,15 @@ class RiskControlManager:
         self._current_risk_level: RiskLevel = RiskLevel.LOW
         self._last_check: Optional[datetime] = None
 
+        # AQ-015 B5 (AQ-010 P0-2): 当日已实现盈亏累计 (比例口径, 与
+        # circuit_breaker_threshold 一致, 0.04 即 4%), 由 record_trade_result
+        # 喂入; assess_risk 在 position_data 无 daily_pnl_percent 注入时
+        # 回落到该累计值, 修复“风险日志回撤恒 0”死链路。
+        # 已知局限: 内存态、重启归零 (日界按 UTC 翻转归零);
+        # 持久化不在本批范围。
+        self._daily_pnl_accumulated: float = 0.0
+        self._daily_pnl_day = datetime.now().date()
+
     def assess_risk(
         self,
         market_data: Dict[str, Any],
@@ -381,7 +390,7 @@ class RiskControlManager:
         current_price = market_data.get("price", 0)
         position_percent = position_data.get("position_percent", 0)
 
-        daily_pnl = position_data.get("daily_pnl_percent", 0)
+        daily_pnl = position_data.get("daily_pnl_percent", self._daily_pnl_accumulated)
         drawdown = abs(daily_pnl) if daily_pnl < 0 else 0
 
         # 评估风险等级
@@ -538,6 +547,15 @@ class RiskControlManager:
         """
         pnl_percent = trade_result.get("pnl_percent", 0)
         outcome = trade_result.get("outcome", "")
+
+        # AQ-015 B5 (AQ-010 P0-2): 累加当日已实现盈亏 (比例口径,
+        # 如 -0.04 即 -4%), 供 assess_risk 无注入时回落取数;
+        # UTC 日界翻转归零 (内存态, 重启归零, 持久化不在本批范围)
+        today = datetime.now().date()
+        if today != self._daily_pnl_day:
+            self._daily_pnl_day = today
+            self._daily_pnl_accumulated = 0.0
+        self._daily_pnl_accumulated += pnl_percent
 
         if outcome == "loss":
             self.circuit_breaker_boundary.record_loss(pnl_percent)
