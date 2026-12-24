@@ -220,11 +220,17 @@ class TestNativeBuyTrendGateCycle:
 
     @pytest.mark.asyncio
     async def test_cycle_native_buy_allowed_on_up_day(self) -> None:
-        """对照组: 24h 单边上涨日 + AI 原生 BUY → 正常开多 (零回归)。"""
+        """对照组: 24h 上涨日 + AI 原生 BUY → 正常开多 (零回归)。
+
+        min_confidence_open=0 关置信度门禁以隔离考察趋势门禁 (集成层
+        对单调上涨日的既有折扣链与本门禁无关)。
+        """
+        from tests.harness.runner import build_harness_config
+
         market = SyntheticMarket(
             phases=[("up", 130)],
             base_price=60000.0,
-            bar_pct=0.007,  # 与 W6b test_asymmetry_a 对照组同参 (可开仓语境)
+            bar_pct=0.003,  # ATR < 0.55%, 不触发 ATR 开仓门禁
             base_time=datetime(2026, 1, 1),
         )
         runner = ScenarioRunner(
@@ -232,6 +238,7 @@ class TestNativeBuyTrendGateCycle:
             ai_client=IntegratingScriptedAIClient(
                 [{"signal": "BUY", "confidence": 0.9}]
             ),
+            config=build_harness_config(min_confidence_open=0.0),
         )
         result = await runner.run(1)
         assert not result.cycle_errors(), f"周期异常: {result.cycle_errors()}"

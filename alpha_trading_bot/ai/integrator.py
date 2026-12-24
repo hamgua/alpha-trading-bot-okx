@@ -30,6 +30,8 @@ from alpha_trading_bot.config.thresholds import (
     ADAPTIVE_FLIP_TREND_ALIGNMENT_ENABLED,
     ADAPTIVE_FLIP_MAX_DAILY_DECLINE,
     STANDARD_NATIVE_BUY_TREND_GATE_ENABLED,
+    STANDARD_OPEN_ATR_GATE_ENABLED,
+    MAX_TRADE_ATR_PERCENT,
     SIGNAL_DISCOUNT_FLOOR,
     TECHNICAL_FLIP_CONFIDENCE_CAP,
 )
@@ -865,6 +867,50 @@ class AISignalIntegrator:
                 logger.warning(f"[AI信号集成] {native_block_reason} → BUY降级HOLD")
                 result.adjustments_made.append(
                     f"AI原生BUY趋势对齐门禁: BUY→HOLD ({native_block_reason})"
+                )
+                original_signal = "HOLD"
+
+        # ===== 1.3. ATR 开仓门禁 (AQ-015 B4⑫-a) =====
+        # W6b 模式不对称 (a): adaptive 侧 decision_engine 在 atr_percent >
+        # MAX_TRADE_ATR_PERCENT 时禁开 (BUY/SHORT 全路径), standard 主通道
+        # (bot._execute_signal) 不查 ATR。bot.py 不在本任务允许改动范围,
+        # 门禁落在集成层 (AIClient 共享路径) 对齐 adaptive 口径: 高波动时
+        # AI 原生 BUY/SHORT 降级 HOLD。阈值与 adaptive 侧同源 (固定常量
+        # MAX_TRADE_ATR_PERCENT); STANDARD_OPEN_ATR_GATE_ENABLED=false
+        # 可关 (默认启用)。
+        # 两类豁免 (不改动既有已审定语义, 避免双重拦截):
+        # - technically_flipped: 技术翻转 BUY 归 AQ-012A 翻转门禁管
+        #   (其事故语境本身即高波动 ATR 0.92%, 若此处再拦会改变
+        #   AQ-012A 已固定的翻转语义);
+        # - oversold_rebound 拄底通道: 与 AQ-012A 极端超卖豁免/R/R 过滤
+        #   豁免同思路 (执行层仍有 1h 动量守卫/每日上限/半仓兑底,
+        #   见 2026-11-24 底部捕获系列修复)。
+        if (
+            original_signal in ("BUY", "SHORT")
+            and not technically_flipped
+            and STANDARD_OPEN_ATR_GATE_ENABLED
+        ):
+            try:
+                _atr_pct = float(
+                    (market_data.get("technical") or {}).get("atr_percent", 0) or 0
+                )
+            except (TypeError, ValueError):
+                _atr_pct = 0.0
+            _oversold_dip_exempt = (
+                result.buy_condition_result is not None
+                and result.buy_condition_result.mode == "oversold_rebound"
+            )
+            if _atr_pct > MAX_TRADE_ATR_PERCENT and not _oversold_dip_exempt:
+                _direction_word = "做多" if original_signal == "BUY" else "做空"
+                _atr_reason = (
+                    f"高波动市场禁止{_direction_word}: "
+                    f"ATR={_atr_pct * 100:.2f}% > "
+                    f"{MAX_TRADE_ATR_PERCENT * 100:.2f}% "
+                    f"(ATR 开仓门禁 AQ-015 B4⑫-a)"
+                )
+                logger.warning(f"[AI信号集成] {_atr_reason} → 降级HOLD")
+                result.adjustments_made.append(
+                    f"{original_signal}→HOLD {_atr_reason}"
                 )
                 original_signal = "HOLD"
 

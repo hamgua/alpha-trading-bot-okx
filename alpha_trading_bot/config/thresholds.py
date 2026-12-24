@@ -996,6 +996,19 @@ SIGNAL_DISCOUNT_FLOOR = 0.70
 #   - core/decision_engine.py: _make_buy_decision / _make_short_decision
 MAX_TRADE_ATR_PERCENT = 0.0055
 
+# AQ-015 B4⑫-a: ATR 开仓门禁的集成层开关 (W6b 模式不对称 a 的修复)。
+# 不对称现状: adaptive 侧 decision_engine 在 atr_percent > MAX_TRADE_ATR_
+# PERCENT 时禁开 (BUY/SHORT 全路径), standard 主通道 (bot._execute_signal)
+# 只查置信度门禁不查 ATR。bot.py 不在本任务允许改动范围, 门禁落在集成层
+# (ai/integrator.py 步骤 1.3, AIClient 共享路径) 对齐 adaptive 口径:
+# atr_percent > MAX_TRADE_ATR_PERCENT 时 BUY/SHORT 降级 HOLD。
+# 设计参照 AQ-012A 范式: 默认启用 + env 可关 (阈值本体复用固定常量
+# MAX_TRADE_ATR_PERCENT, 与 adaptive 侧同源, 不另设可调阈值)。
+# 引用方: ai/integrator.py 步骤 1.3 (ATR 开仓门禁)
+STANDARD_OPEN_ATR_GATE_ENABLED = (
+    os.getenv("STANDARD_OPEN_ATR_GATE_ENABLED", "true").lower() == "true"
+)
+
 # BUY 路径强下跌趋势门禁的最小趋势强度（默认 0.40）
 # dream 2026-09-17-volatility-scenario-matrix / R9: _make_buy_decision 的
 # bearish 拦截依赖 market_structure, 而 MarketStructureAnalyzer 基于 swing 点,

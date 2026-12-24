@@ -32,20 +32,22 @@ from datetime import datetime
 
 
 # ======================================================================
-# a. standard 主通道无 ATR 开仓门禁
+# a. standard 主通道 ATR 开仓门禁 (AQ-015 B4⑫-a 已修复, 翻绿)
 # ======================================================================
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    reason=(
-        "AQ-014 W6b 模式不对称 (a): standard 主通道无 ATR 开仓门禁 —— "
-        "ATR>0.55% 时 decision_engine (adaptive 侧) 禁开, 但 standard bot "
-        "的 _execute_signal 主路径不检查 ATR。按现状记录, 待人工确认。"
-    )
-)
 async def test_asymmetry_a_standard_should_honor_atr_open_gate() -> None:
-    """理想: ATR>0.55% 时 standard 主通道 BUY 也应禁开 (与 adaptive 对齐)。"""
+    """对称化后: ATR>0.55% 时 standard 主通道 BUY 禁开 (与 adaptive 对齐)。
+
+    AQ-015 B4⑫-a: 门禁落在集成层 (integrator 步骤 1.3, AIClient 共享
+    路径, 阈值同源 MAX_TRADE_ATR_PERCENT)。原 xfail 登记的不对称现状
+    已修复; 驱动方式改为 IntegratingScriptedAIClient (脚本信号 + 真实
+    集成器, 与真实 AIClient.get_signal 同口径), 否则周期级考察不到
+    集成层门禁。
+    """
+    from tests.harness.runner import IntegratingScriptedAIClient
+
     market = SyntheticMarket(
         phases=[("up", 124)],
         base_price=60000.0,
@@ -53,11 +55,17 @@ async def test_asymmetry_a_standard_should_honor_atr_open_gate() -> None:
         base_time=datetime(2026, 1, 1),
     )
     runner = ScenarioRunner(
-        market, ai_script=[{"signal": "BUY", "confidence": 0.9}]
+        market,
+        ai_client=IntegratingScriptedAIClient(
+            [{"signal": "BUY", "confidence": 0.9}]
+        ),
     )
     result = await runner.run(1)
     assert result.cycles[0].action != "open_long", (
-        "理想行为: ATR>0.55% 主通道禁开; 当前实际开仓 = 不对称 (a) 现状"
+        "对称化后: ATR>0.55% 主通道禁开 (AQ-015 B4⑫-a)"
+    )
+    assert result.logs_with("ATR 开仓门禁"), (
+        "应命中集成层 ATR 开仓门禁 (归因日志)"
     )
 
 
