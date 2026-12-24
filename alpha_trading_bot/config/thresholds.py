@@ -948,6 +948,22 @@ ADAPTIVE_FLIP_MAX_DAILY_DECLINE = float(
     os.getenv("ADAPTIVE_FLIP_MAX_DAILY_DECLINE", "0.0")
 )
 
+# AQ-015 B4⑫-d: 市场结构 24h/4h 一致性门槛与 AQ-012A 严格度对齐。
+# 不对称现状 (W6b 登记 d): MarketStructureAnalyzer 内联 ±3.0% 门槛
+# (long 建议需 24h > -3.0%, short 需 < +3.0%), 而 AQ-012A 翻转门禁
+# 默认 0.0% (任何负 24h 涨跌即拦) —— 两套逆势口径严格度不同,
+# 语义边界不一致 (例: 24h -2% 时结构 long 建议保留而翻转 BUY 被禁)。
+# 对齐方向: 取更严格一侧 (与 AQ-012A 一致, 任务书指定): 默认 0.0 =
+# long 建议遇任何负 24h 涨跌 / short 建议遇任何正 24h 涨跌即降级
+# none (change_percent 缺失/为 0 视为未知, 门槛不启用, 零回归口径
+# 与原 ±3.0 实现一致)。
+# 引用方: ai/market_structure.py _generate_trading_advice (24h/4h 一致性门槛)
+# 默认 0.0 与 ADAPTIVE_FLIP_MAX_DAILY_DECLINE (AQ-012A) 默认值同源对齐;
+# env 可单独调整 (两套门禁各自可运维, 默认严格度一致)。
+STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT = float(
+    os.getenv("STRUCTURE_CONSISTENCY_MAX_CHANGE_PCT", "0.0")
+)
+
 # AQ-015 B4④: AI 原生 BUY 趋势对齐门禁 (AQ-012A 的对称补全)。
 # W6b 周期级实跑缺陷: 24h 单边下跌日 (结构 bearish 语境), standard
 # 主通道 AI 原生 BUY 不经任何趋势/bearish 门禁直接开多; AQ-012A 只拦
