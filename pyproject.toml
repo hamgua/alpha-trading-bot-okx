@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "alpha-trading-bot-okx"
 # 版本号唯一事实来源 (AQ-013C)：alpha_trading_bot/__init__.__version__
 # 必须与此值保持一致（由 tests/unit/test_startup.py 一致性单测锁定）。
-version = "4.2.0"
+version = "4.3.0"
 description = "基于模块化架构的OKX加密货币交易机器人"
 readme = "README.md"
 requires-python = ">=3.9"
