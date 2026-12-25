@@ -15,9 +15,11 @@ integrator = AISignalIntegrator()
 result = integrator.process(market_data)
 """
 
+import json
 import logging
 import traceback
-from typing import Dict, Any, Optional
+from datetime import datetime, timezone
+from typing import Dict, Any, List, Optional
 from dataclasses import dataclass
 
 from alpha_trading_bot.config.thresholds import (
@@ -34,6 +36,9 @@ from alpha_trading_bot.config.thresholds import (
     MAX_TRADE_ATR_PERCENT,
     SIGNAL_DISCOUNT_FLOOR,
     TECHNICAL_FLIP_CONFIDENCE_CAP,
+    SHADOW_TREND_DECAY_LOG,
+    SHADOW_CAND_A_MIN_CHANGE_PCT,
+    SHADOW_OPEN_GATE_CONFIDENCE,
 )
 
 from .adaptive_buy_condition import (
@@ -329,6 +334,11 @@ class AISignalIntegrator:
         # ========== 诊断日志：记录每个阶段的置信度 ==========
         conf_history = [(0, "原始", original_confidence)]
 
+        # AQ-017 A: 影子模式惩罚项采集 (纯日志, 零行为变化)。
+        # 仅在 SHADOW_TREND_DECAY_LOG 启用时追加; 关闭时不产生任何
+        # 采集开销路径之外的行为。元素: {"name": 惩罚项名, "deduction": 扣减值}
+        shadow_penalties: List[Dict[str, Any]] = []
+
         # 2026-11 折扣下限追踪: 技术翻转 (HOLD→BUY) 后的基准置信度。
         # 后续 R/R 过滤 / 信号优化 / 高位过滤的累计折扣不得低于
         # SIGNAL_DISCOUNT_FLOOR 乘数 (防止门禁数学性不可达, 见 thresholds.py)。
@@ -416,6 +426,16 @@ class AISignalIntegrator:
                                 original_confidence - decline_result.buy_penalty,
                                 self._t().confidence_floor,
                             )
+                            # AQ-017 A: 影子采集——持续下跌 BUY 惩罚扣减值
+                            if SHADOW_TREND_DECAY_LOG:
+                                shadow_penalties.append(
+                                    {
+                                        "name": "持续下跌BUY惩罚",
+                                        "deduction": round(
+                                            old_conf - original_confidence, 6
+                                        ),
+                                    }
+                                )
                             result.adjustments_made.append(
                                 f"持续下跌检测: BUY信号置信度降低{decline_result.buy_penalty:.0%} "
                                 f"({old_conf:.0%}→{original_confidence:.0%})"
@@ -474,6 +494,14 @@ class AISignalIntegrator:
                 if new_conf < penalty_floor and old_conf >= penalty_floor:
                     new_conf = penalty_floor
                 original_confidence = new_conf
+                # AQ-017 A: 影子采集——SHORT 趋势非下跌惩罚
+                if SHADOW_TREND_DECAY_LOG:
+                    shadow_penalties.append(
+                        {
+                            "name": "SHORT趋势非下跌惩罚",
+                            "deduction": round(old_conf - original_confidence, 6),
+                        }
+                    )
                 result.adjustments_made.append(
                     f"SHORT优化: 趋势非下跌，置信度降低{int((1 - penalty) * 100)}% ({old_conf:.0%}→{original_confidence:.0%})"
                 )
@@ -488,12 +516,28 @@ class AISignalIntegrator:
                 result.adjustments_made.append(
                     f"SHORT优化: 低价位做空风险高，置信度降低{int((1 - self._t().short_very_low_price_penalty) * 100)}% ({old_conf:.0%}→{original_confidence:.0%})"
                 )
+                # AQ-017 A: 影子采集——SHORT 低价位惩罚
+                if SHADOW_TREND_DECAY_LOG:
+                    shadow_penalties.append(
+                        {
+                            "name": "SHORT低价位惩罚",
+                            "deduction": round(old_conf - original_confidence, 6),
+                        }
+                    )
             elif price_position < self._t().short_low_price_threshold:
                 old_conf = original_confidence
                 original_confidence *= self._t().short_low_price_penalty
                 result.adjustments_made.append(
                     f"SHORT优化: 价格偏低（<{int(self._t().short_low_price_threshold * 100)}%），置信度降低{int((1 - self._t().short_low_price_penalty) * 100)}% ({old_conf:.0%}→{original_confidence:.0%})"
                 )
+                # AQ-017 A: 影子采集——SHORT 价格偏低惩罚
+                if SHADOW_TREND_DECAY_LOG:
+                    shadow_penalties.append(
+                        {
+                            "name": "SHORT价格偏低惩罚",
+                            "deduction": round(old_conf - original_confidence, 6),
+                        }
+                    )
 
             # 3. 如果在持续下跌趋势中，SHORT 信号应该增强（这是顺势）
             if decline_result and decline_result.is_detected:
@@ -998,6 +1042,16 @@ class AISignalIntegrator:
                             # R/R计算因数据不足返回0，降低置信度但保留BUY信号
                             old_conf = original_confidence
                             original_confidence *= 0.70
+                            # AQ-017 A: 影子采集——R/R 数据不足惩罚
+                            if SHADOW_TREND_DECAY_LOG:
+                                shadow_penalties.append(
+                                    {
+                                        "name": "R_R数据不足惩罚",
+                                        "deduction": round(
+                                            old_conf - original_confidence, 6
+                                        ),
+                                    }
+                                )
                             result.adjustments_made.append(
                                 f"R/R过滤: R/R数据不足(R/R=0)，"
                                 f"置信度降低30%({old_conf:.0%}→{original_confidence:.0%})"
@@ -1010,6 +1064,16 @@ class AISignalIntegrator:
                             # R/R在1.0-1.5之间，降低置信度但保留BUY信号（精而准策略）
                             old_conf = original_confidence
                             original_confidence *= 0.80
+                            # AQ-017 A: 影子采集——R/R 偏低惩罚
+                            if SHADOW_TREND_DECAY_LOG:
+                                shadow_penalties.append(
+                                    {
+                                        "name": "R_R偏低惩罚",
+                                        "deduction": round(
+                                            old_conf - original_confidence, 6
+                                        ),
+                                    }
+                                )
                             result.adjustments_made.append(
                                 f"R/R过滤: R/R={rr_result.rr_ratio:.2f}偏低，"
                                 f"置信度降低20%({old_conf:.0%}→{original_confidence:.0%})"
@@ -1046,6 +1110,16 @@ class AISignalIntegrator:
                         # R/R勉强，降低置信度
                         old_conf = original_confidence
                         original_confidence *= 0.85
+                        # AQ-017 A: 影子采集——R/R 勉强惩罚
+                        if SHADOW_TREND_DECAY_LOG:
+                            shadow_penalties.append(
+                                {
+                                    "name": "R_R勉强惩罚",
+                                    "deduction": round(
+                                        old_conf - original_confidence, 6
+                                    ),
+                                }
+                            )
                         result.adjustments_made.append(
                             f"R/R过滤: R/R={rr_result.rr_ratio:.2f}勉强, "
                             f"置信度降低15%({old_conf:.0%}→{original_confidence:.0%})"
@@ -1075,6 +1149,16 @@ class AISignalIntegrator:
                         if rr_result.rr_ratio <= 0:
                             old_conf = original_confidence
                             original_confidence *= 0.70
+                            # AQ-017 A: 影子采集——SHORT R/R 数据不足惩罚
+                            if SHADOW_TREND_DECAY_LOG:
+                                shadow_penalties.append(
+                                    {
+                                        "name": "SHORT_R_R数据不足惩罚",
+                                        "deduction": round(
+                                            old_conf - original_confidence, 6
+                                        ),
+                                    }
+                                )
                             result.adjustments_made.append(
                                 f"R/R过滤: SHORT R/R数据不足(R/R=0)，"
                                 f"置信度降低30%({old_conf:.0%}→{original_confidence:.0%})"
@@ -1082,6 +1166,16 @@ class AISignalIntegrator:
                         elif rr_result.rr_ratio >= 1.0:
                             old_conf = original_confidence
                             original_confidence *= 0.80
+                            # AQ-017 A: 影子采集——SHORT R/R 偏低惩罚
+                            if SHADOW_TREND_DECAY_LOG:
+                                shadow_penalties.append(
+                                    {
+                                        "name": "SHORT_R_R偏低惩罚",
+                                        "deduction": round(
+                                            old_conf - original_confidence, 6
+                                        ),
+                                    }
+                                )
                             result.adjustments_made.append(
                                 f"R/R过滤: SHORT R/R={rr_result.rr_ratio:.2f}偏低，"
                                 f"置信度降低20%({old_conf:.0%}→{original_confidence:.0%})"
@@ -1162,6 +1256,16 @@ class AISignalIntegrator:
                         penalty = self._t().btc_high_risk_penalty
                         old_conf = original_confidence
                         original_confidence *= 1 - penalty
+                        # AQ-017 A: 影子采集——BTC 高位风险惩罚 (伴随持续下跌)
+                        if SHADOW_TREND_DECAY_LOG:
+                            shadow_penalties.append(
+                                {
+                                    "name": "BTC高位风险惩罚",
+                                    "deduction": round(
+                                        old_conf - original_confidence, 6
+                                    ),
+                                }
+                            )
                         result.adjustments_made.append(
                             f"BTC检测: 高位风险+持续下跌，置信度降低{penalty * 100:.0f}% ({old_conf:.0%}→{original_confidence:.0%})"
                         )
@@ -1170,6 +1274,18 @@ class AISignalIntegrator:
                         penalty = self._t().btc_high_risk_penalty_no_decline
                         old_conf = original_confidence
                         original_confidence *= penalty
+                        # AQ-017 A: 影子采集——BTC 高位风险惩罚 (主导压制项,
+                        # 策略报告修正点: 无下跌语境为 ×0.30 即 -70%, 必须纳入
+                        # 反事实, 否则影子数据会低估趋势衰减语境的可放行量)
+                        if SHADOW_TREND_DECAY_LOG:
+                            shadow_penalties.append(
+                                {
+                                    "name": "BTC高位风险惩罚",
+                                    "deduction": round(
+                                        old_conf - original_confidence, 6
+                                    ),
+                                }
+                            )
                         result.adjustments_made.append(
                             f"BTC检测: 高位风险，置信度降低{int((1 - penalty) * 100)}% ({old_conf:.0%}→{original_confidence:.0%})"
                         )
@@ -1258,6 +1374,50 @@ class AISignalIntegrator:
                 original_confidence = optimized.adjusted_confidence
                 conf_history.append((4, "HighPrice", original_confidence))
 
+                # AQ-017 A: 影子采集——HighPrice 优化器必覆盖项重算
+                # (近高点项 + RSI 项)。high_price_buy_optimizer 不在本任务
+                # 允许修改范围, 此处用同一 config/同一公式从既有输入重算
+                # 扣减值 (与本优化器内部逻辑同式; 忽略逐步 floor clamp 的
+                # 路径依赖, 属影子估算口径)。步骤 4 门禁保证此处仅 BUY
+                # 信号 (非 HOLD 免惩罚路径), 与优化器内 penalty 生效条件一致。
+                if SHADOW_TREND_DECAY_LOG and self.high_price_optimizer is not None:
+                    try:
+                        _hp_cfg = self.high_price_optimizer.config
+                        _hp_tech = market_data.get("technical", {})
+                        _hp_rsi = float(_hp_tech.get("rsi", 50) or 0)
+                        _hp_trend = float(_hp_tech.get("trend_strength", 0) or 0)
+                        _hp_factor = (
+                            _hp_cfg.strong_trend_penalty_reduction
+                            if _hp_trend > _hp_cfg.strong_trend_threshold
+                            else 1.0
+                        )
+                        _hp_thr = self.high_price_optimizer._get_thresholds(
+                            str(getattr(optimized, "price_level", "low"))
+                        )
+                        # RSI 项: rsi >= 阈值 → min(超阈/10 × 0.12, 0.12) × 系数
+                        if _hp_rsi >= _hp_thr["rsi_threshold"]:
+                            _hp_overshoot = (_hp_rsi - _hp_thr["rsi_threshold"]) / 10
+                            shadow_penalties.append(
+                                {
+                                    "name": "HighPrice_RSI过高惩罚",
+                                    "deduction": round(
+                                        min(_hp_overshoot * 0.12, 0.12) * _hp_factor,
+                                        6,
+                                    ),
+                                }
+                            )
+                        # 近高点项: 接近近期高点 → 0.08 × 系数
+                        _hp_price = float(market_data.get("price", 0) or 0)
+                        if self.high_price_optimizer._is_near_recent_high(_hp_price):
+                            shadow_penalties.append(
+                                {
+                                    "name": "HighPrice接近近期高点惩罚",
+                                    "deduction": round(0.08 * _hp_factor, 6),
+                                }
+                            )
+                    except Exception as _shadow_e:
+                        logger.debug(f"[影子] HighPrice惩罚项重算跳过: {_shadow_e}")
+
             except Exception as e:
                 logger.warning(
                     f"HighPriceBuyOptimizer处理失败: {e}, 位置: {traceback.format_exc(limit=3)}"
@@ -1311,6 +1471,20 @@ class AISignalIntegrator:
             self._t().confidence_ceiling,
         )
 
+        # ===== AQ-017 A: 影子日志输出 (纯日志, 零行为变化) =====
+        # 惩罚栈判定已完成 (步骤 0~4 全部结束), 与实际最终置信度一并
+        # 写入结构化 [影子] 日志行; 任何异常仅告警, 不影响主流程。
+        if SHADOW_TREND_DECAY_LOG:
+            try:
+                self._emit_shadow_trend_decay_log(
+                    market_data=market_data,
+                    result=result,
+                    shadow_penalties=shadow_penalties,
+                    pre_clamp_confidence=original_confidence,
+                )
+            except Exception as e:
+                logger.warning(f"[影子] 趋势衰减反事实日志失败(已忽略): {e}")
+
         # 记录置信度变化历史
         conf_history.append((5, "最终", result.final_confidence))
 
@@ -1331,6 +1505,115 @@ class AISignalIntegrator:
                 logger.info(f"  - {adj}")
 
         return result
+
+    def _emit_shadow_trend_decay_log(
+        self,
+        market_data: Dict[str, Any],
+        result: "IntegratedSignalResult",
+        shadow_penalties: List[Dict[str, Any]],
+        pre_clamp_confidence: float,
+    ) -> None:
+        """AQ-017 A: 输出单行结构化 [影子] 日志 (零行为变化)。
+
+        反事实口径 (candA, 策略研究校准报告): "确认趋势衰减"语境成立
+        (HTF bullish + 24h 涨跌 ≥ SHADOW_CAND_A_MIN_CHANGE_PCT +
+        trend_direction up) 时, 各惩罚项减半后的假想置信度 =
+        实际置信度 + 0.5 × Σ惩罚项扣减值 (同一 floor/ceiling clamp)。
+
+        歧义解释记录 (对现网行为影响最小的解释):
+        - 惩罚项扣减值按各惩罚发生点的实际扣减 (含 floor clamp 路径依赖)
+          采集, 反事实为加法近似, 不重放整条流水线 (重放需变更各优化器
+          内部状态, 超出允许修改范围且零行为风险不可控)。
+        - candA 不成立时仍输出影子行 (便于回填时统计 candA 语境占比),
+          但 counterfactual_confidence / action_if_released 为 null/"n/a"
+          (即"不产生反事实字段"的约定输出)。
+        - action_if_released 为 open/skip 预判 (反事实置信度 vs
+          SHADOW_OPEN_GATE_CONFIDENCE), 不代表真实执行层决策。
+
+        回填键: cycle_ts (周期时间戳, 优先取 market_data["timestamp"],
+        毫秒 epoch; 缺失时用当前 UTC 时间)。
+        """
+        ts_raw = market_data.get("timestamp")
+        ts_val: Optional[float] = None
+        if ts_raw is not None:
+            try:
+                ts_val = float(ts_raw)
+            except (TypeError, ValueError):
+                ts_val = None
+        if ts_val is not None:
+            cycle_ts = datetime.fromtimestamp(
+                ts_val / 1000.0, tz=timezone.utc
+            ).isoformat()
+        else:
+            cycle_ts = datetime.now(timezone.utc).isoformat()
+
+        technical = market_data.get("technical") or {}
+        htf_structure = str(market_data.get("market_structure_htf", "") or "")
+        try:
+            change_percent = float(market_data.get("change_percent", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            change_percent = 0.0
+        trend_direction = str(technical.get("trend_direction", "") or "")
+
+        cand_a = (
+            htf_structure == "bullish"
+            and change_percent >= SHADOW_CAND_A_MIN_CHANGE_PCT
+            and trend_direction == "up"
+        )
+
+        penalty_sum = sum(float(p.get("deduction", 0.0)) for p in shadow_penalties)
+        if cand_a:
+            counterfactual_confidence = min(
+                max(
+                    pre_clamp_confidence + 0.5 * penalty_sum,
+                    self._t().confidence_floor,
+                ),
+                self._t().confidence_ceiling,
+            )
+            action_if_released = (
+                "open"
+                if counterfactual_confidence >= SHADOW_OPEN_GATE_CONFIDENCE
+                else "skip"
+            )
+        else:
+            counterfactual_confidence = None
+            action_if_released = "n/a"
+
+        try:
+            price = float(market_data.get("price", 0) or 0)
+        except (TypeError, ValueError):
+            price = 0.0
+
+        payload: Dict[str, Any] = {
+            "schema": "aq017_shadow_v1",
+            # 周期时间戳即回填键 (毫秒 epoch 原值 + ISO 可读值)
+            "cycle_ts": cycle_ts,
+            "cycle_ts_ms": ts_raw if ts_raw is not None else None,
+            "original_signal": result.original_signal,
+            "original_confidence": round(result.original_confidence, 6),
+            "penalties": [
+                {"name": p.get("name", ""), "deduction": p.get("deduction", 0.0)}
+                for p in shadow_penalties
+            ],
+            "actual_final_confidence": round(result.final_confidence, 6),
+            "cand_a": cand_a,
+            "cand_a_conditions": {
+                "htf_structure": htf_structure,
+                "change_percent": change_percent,
+                "min_change_percent": SHADOW_CAND_A_MIN_CHANGE_PCT,
+                "trend_direction": trend_direction,
+            },
+            "counterfactual_confidence": (
+                round(counterfactual_confidence, 6)
+                if counterfactual_confidence is not None
+                else None
+            ),
+            "action_if_released": action_if_released,
+            "final_signal": result.final_signal,
+            "price": price,
+            "backfill_key": cycle_ts,
+        }
+        logger.info("[影子] %s", json.dumps(payload, ensure_ascii=False))
 
     def get_statistics(self) -> Dict[str, Any]:
         """获取统计信息"""

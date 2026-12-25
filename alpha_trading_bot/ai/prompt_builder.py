@@ -23,6 +23,7 @@ from alpha_trading_bot.config.thresholds import (
     PROMPT_HOLD_CONF_MAX,
     PROMPT_HOLD_CONF_MIN,
     PROMPT_RR_GATE_MIN,
+    PROMPT_PHASE_AWARE_ENABLED,
 )
 
 
@@ -274,10 +275,111 @@ class PromptBuilder:
             htf_structure=market_data.get("market_structure_htf", ""),
             change_24h_pct=float(market_data.get("change_percent", 0.0) or 0.0),
         )
+        # AQ-017 B: 趋势阶段判别段落仅在 PROMPT_PHASE_AWARE_ENABLED 开启时
+        # 追加到 prompt 末尾; 关闭时不产生任何额外输出, build_prompt 结果
+        # 与现版逐字节一致 (不触碰 _format_prompt 模板)。
+        if PROMPT_PHASE_AWARE_ENABLED:
+            prompt += cls._build_phase_aware_block(market_data)
         # Jev 快车道初读：仅升级路径注入；None 时保持旧输出逐字节一致
         if jev_context:
             prompt += f"\n## 快速模型初读（仅供参考，请独立判断）\n" f"{jev_context}\n"
         return prompt
+
+    @classmethod
+    def _build_phase_aware_block(cls, market_data: Dict[str, Any]) -> str:
+        """AQ-017 B: 趋势阶段判别段落 (仅 PROMPT_PHASE_AWARE_ENABLED 开启时调用)。
+
+        目标: 让模型区分"峰值后延伸段"与"主升段回调", 前者主动低置信/HOLD。
+        约束 (策略报告修正点):
+        - 数据只从 market_data 既有字段取 (price/high/recent_15m_summary/
+          change_percent/market_structure_htf/technical.trend_direction),
+          缺字段时该子项整行省略, 不填默认值误导模型;
+        - 措辞不得包含任何"提高置信度/放宽标准"类引导 (抬带=重新纳入
+          亏损样本), 也不整体抬升置信度带。
+        """
+        lines: list = []
+
+        def _num(value: Any) -> Optional[float]:
+            """安全取数: 非有限/缺失/非正数一律返回 None (子项省略)。"""
+            try:
+                result = float(value)
+            except (TypeError, ValueError):
+                return None
+            if result != result or result <= 0:
+                return None
+            return result
+
+        price = _num(market_data.get("price", 0))
+        high_24h = _num(market_data.get("high", 0))
+
+        # 子项 1: 距 24h 高点位置 + 回调深度 (需 high 与 price 同时有效)
+        if price is not None and high_24h is not None:
+            dist_pct = (price - high_24h) / high_24h * 100
+            pullback_pct = (high_24h - price) / high_24h * 100
+            lines.append(
+                f"- 距24h高点位置: {dist_pct:+.2f}% "
+                f"(24h高点: {high_24h:.2f}, 当前价: {price:.2f})"
+            )
+            lines.append(f"- 自24h高点回调深度: {pullback_pct:.2f}%")
+
+        # 子项 2: 日内峰值区间位置 (15m 粒度 24h 摘要)
+        summary = market_data.get("recent_15m_summary")
+        if isinstance(summary, dict):
+            pos_pct = summary.get("position_pct")
+            high_15m = summary.get("high_24h_15m")
+            low_15m = summary.get("low_24h_15m")
+            if pos_pct is not None:
+                try:
+                    lines.append(
+                        f"- 15m粒度24h区间位置: {float(pos_pct):.0f}% "
+                        f"(<15%贴近低点, >85%贴近高点)"
+                    )
+                except (TypeError, ValueError):
+                    pass
+            if high_15m is not None and low_15m is not None:
+                try:
+                    lines.append(
+                        f"- 近24h(15m粒度) 峰值: {float(high_15m):.2f} / "
+                        f"谷值: {float(low_15m):.2f}"
+                    )
+                except (TypeError, ValueError):
+                    pass
+
+        # 子项 3: HTF 共振信息 (4h 结构 + 24h 涨跌 + 当前趋势方向)
+        htf = str(market_data.get("market_structure_htf", "") or "")
+        change_24h = market_data.get("change_percent")
+        trend_dir = str(
+            (market_data.get("technical") or {}).get("trend_direction", "") or ""
+        )
+        resonance_parts: list = []
+        if htf and htf != "unknown":
+            resonance_parts.append(f"4h结构: {htf}")
+        if change_24h is not None:
+            try:
+                resonance_parts.append(f"24h涨跌幅: {float(change_24h):+.2f}%")
+            except (TypeError, ValueError):
+                pass
+        if trend_dir:
+            resonance_parts.append(f"当前1h趋势: {trend_dir}")
+        if resonance_parts:
+            lines.append("- HTF共振信息: " + " | ".join(resonance_parts))
+
+        block = "\n\n【趋势阶段判别】(输出信号前必须完成阶段判定)\n"
+        if lines:
+            block += "\n".join(lines) + "\n"
+        else:
+            block += "- (本周期阶段数据不足, 按既有指标与风控规则判断)\n"
+        block += (
+            "阶段判别要求:\n"
+            "- 【峰值后延伸段】: 价格沿24h高点/日内峰值继续延伸 (贴近24h高点、"
+            "距高点不足1%)且短期涨幅已大量兑现、动能处于尾段 → 此类BUY信号请"
+            "主动给出低置信度, 或直接输出HOLD。\n"
+            "- 【主升段回调】: 主升段之后自24h高点/日内峰值回落、回调深度明显"
+            "但结构未破坏 (HTF共振看多、趋势未转空) → 此类回调段BUY信号在满足"
+            "全部买入条件时可给高置信度。\n"
+            "- 无法判定时按既有指标与风控规则处理, 不强行归类。"
+        )
+        return block
 
     @classmethod
     def _format_prompt(
