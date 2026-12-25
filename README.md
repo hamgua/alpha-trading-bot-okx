@@ -14,8 +14,9 @@
 - **状态持久化** - 高水位、日限计数、止损棘轮、决策日志均持久化，进程重启不重置、不产生"重启即清零"漏洞
 
 ### 🤖 AI信号增强
-- **多AI提供商支持** - 自建模型（qwen_self_built，qwen4-35b-a3b-fp8）、DeepSeek、Kimi、OpenAI、Qwen、Gemini、MiniMax
+- **多AI提供商支持** - 自建模型（qwen_self_built，qwen4-35b-a3b-fp8；deepseek_v41_flash，deepseek-v41-flash-unbound）、DeepSeek、Kimi、OpenAI、Qwen、Gemini、MiniMax
 - **自建模型接入** - `qwen_self_built` 渠道走自建 ninfer 推理端点，默认替代 DeepSeek；provider ID 渠道化命名，旧名全链路别名兼容
+- **双模型融合决策** - `deepseek_v41_flash` 与 `qwen_self_built` 同端点（test-models.xxfcloud.com）、共用 `QWEN_SELF_BUILT_API_KEY`，可组合 `AI_MODE=fusion` + `AI_FUSION_PROVIDERS=qwen_self_built,deepseek_v41_flash` 双模型独立置信度加权决策（默认配置不变，启用走 env）
 - **AI信号融合** - consensus / consensus_boosted / weighted / majority / confidence 五种融合策略，支持按提供商加权
 - **降级信号阻断** - AI 降级 reasoning 信号的 BUY 可被阻断为 HOLD（kill-switch 可关）
 - **R/R 动态门禁** - 风险收益比感知：方向一致高 R/R 时放宽开仓置信度门禁（犹豫带），持仓浮亏时平仓门禁下移加速离场
@@ -302,15 +303,15 @@ alpha_trading_bot/
 
 ### 🤖 AI 配置
 - `AI_MODE`: AI 决策模式（single 单AI / fusion 多AI融合；2026-11 起建议 fusion，单 AI 保守易漏底）
-- `AI_DEFAULT_PROVIDER`: 默认提供商（qwen_self_built / deepseek / kimi / openai / qwen / gemini / minimax）
-- `AI_FUSION_PROVIDERS`: 参与融合的提供商列表（逗号分隔）
+- `AI_DEFAULT_PROVIDER`: 默认提供商（qwen_self_built / deepseek_v41_flash / deepseek / kimi / openai / qwen / gemini / minimax）
+- `AI_FUSION_PROVIDERS`: 参与融合的提供商列表（逗号分隔；双模型示例 `qwen_self_built,deepseek_v41_flash`）
 - `AI_FUSION_STRATEGY`: 融合策略（consensus / consensus_boosted / weighted / majority / confidence）
 - `AI_FUSION_WEIGHTS`: 各提供商权重（格式 `provider:weight,...`，未列出默认 1.0）
 - `AI_FUSION_THRESHOLD`: 融合阈值（0.0-1.0，默认 0.6）
 - `AI_BLOCK_DEGRADED_BUY`: 降级 reasoning 信号 BUY 阻断为 HOLD（默认 true，kill-switch）
-- 提供商密钥: `DEEPSEEK_API_KEY` / `KIMI_API_KEY` / `OPENAI_API_KEY` / `QWEN_API_KEY` / `GEMINI_API_KEY`（或 `GOOGLE_API_KEY`，优先级更高）/ `MINIMAX_API_KEY` / `QWEN_SELF_BUILT_API_KEY`（自建 ninfer 端点，旧名 `QWEN38_API_KEY` 兼容）
-- `AI_MAX_TOKENS_QWEN_SELF_BUILT`: 自建推理模型 max_tokens（默认 8000）
-- `AI_TIMEOUT_QWEN_SELF_BUILT_SECONDS`: 自建模型单次请求超时（默认 45 秒）
+- 提供商密钥: `DEEPSEEK_API_KEY` / `KIMI_API_KEY` / `OPENAI_API_KEY` / `QWEN_API_KEY` / `GEMINI_API_KEY`（或 `GOOGLE_API_KEY`，优先级更高）/ `MINIMAX_API_KEY` / `QWEN_SELF_BUILT_API_KEY`（自建 ninfer 端点，旧名 `QWEN38_API_KEY` 兼容；`deepseek_v41_flash` 同端点复用此密钥）
+- `AI_MAX_TOKENS_QWEN_SELF_BUILT`: 自建推理模型 max_tokens（默认 8000；`deepseek_v41_flash` 默认同为 8000，可用 `AI_MAX_TOKENS_DEEPSEEK_V41_FLASH` 覆盖）
+- `AI_TIMEOUT_QWEN_SELF_BUILT_SECONDS`: 自建模型单次请求超时（默认 45 秒；`deepseek_v41_flash` 默认同为 45 秒，可用 `AI_TIMEOUT_DEEPSEEK_V41_FLASH_SECONDS` 覆盖）
 
 #### Jev 快车道（TypeSafe System One）
 
