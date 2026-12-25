@@ -558,6 +558,9 @@ class AIConfig:
         "gemini",
         "minimax",
         "qwen_self_built",  # 2026-12-05: qwen38 → qwen_self_built (旧名走别名)
+        # AQ-018: 同端点 (test-models.xxfcloud.com) DeepSeek-V4.1-Flash 部署,
+        # 新 ID 无历史别名, 可直接用于 AI_FUSION_PROVIDERS/AI_DEFAULT_PROVIDER
+        "deepseek_v41_flash",
     ]
     VALID_STRATEGIES = [
         "weighted",
@@ -681,6 +684,15 @@ class AIConfig:
                 # 环境变量更名 QWEN_SELF_BUILT_API_KEY (自建服务命名), 旧名 QWEN38_API_KEY
                 # 仍兼容回退 (存量部署零改动)。
                 "qwen_self_built": os.getenv(
+                    "QWEN_SELF_BUILT_API_KEY",
+                    os.getenv("QWEN38_API_KEY", "sk-anything"),
+                ),
+                # AQ-018: deepseek-v41-flash-unbound 与 qwen_self_built 同一端点
+                # (test-models.xxfcloud.com), 所有者明确 "apikey 不变" → 不新增
+                # 密钥项, 直接复用 QWEN_SELF_BUILT_API_KEY/QWEN38_API_KEY 链。
+                # 若未来端点拆分独立计费/鉴权, 在此处优先读取新 env (如
+                # DEEPSEEK_V41_API_KEY) 再回退本链即可, 存量部署零改动。
+                "deepseek_v41_flash": os.getenv(
                     "QWEN_SELF_BUILT_API_KEY",
                     os.getenv("QWEN38_API_KEY", "sk-anything"),
                 ),

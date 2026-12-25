@@ -1095,6 +1095,10 @@ class AIClient:
             "deepseek": 3000,
             # 2026-12-05: qwen38 → qwen_self_built (渠道化更名)
             "qwen_self_built": 8000,  # 2000→3000→8000 (2026-11 截断修复)
+            # AQ-018: deepseek-v41-flash-unbound 同为自建端点推理模型,
+            # 参照 qwen_self_built 取 8000 (思考链长度未知, 先同档观察
+            # max_tokens_truncated 指标; 可经 AI_MAX_TOKENS_DEEPSEEK_V41_FLASH 覆盖)
+            "deepseek_v41_flash": 8000,
         }
         value = defaults.get(resolve_provider(provider), 0)
         env_key = f"AI_MAX_TOKENS_{resolve_provider(provider).upper()}"
@@ -1124,6 +1128,10 @@ class AIClient:
             # 2026-12-03 ⑦: 90→45s (超时重试总预算 <= ~1.5min)
             # 2026-12-05: qwen38 → qwen_self_built (渠道化更名)
             "qwen_self_built": 45,
+            # AQ-018: 与 qwen_self_built 同端点同代理, 超时预算对齐 45s
+            # (重试总预算 <= ~1.5min, 15m 周期内可容纳; 可经
+            # AI_TIMEOUT_DEEPSEEK_V41_FLASH_SECONDS 覆盖)
+            "deepseek_v41_flash": 45,
         }
 
         # 2026-12-03 ⑦: 支持环境变量覆盖 (如 AI_TIMEOUT_QWEN_SELF_BUILT_SECONDS=30)
