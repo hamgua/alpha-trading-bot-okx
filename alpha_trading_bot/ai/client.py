@@ -649,6 +649,17 @@ class AIClient:
                     else confidence
                 )
                 logger.debug(f"[AI原始响应] {provider}: {response}")
+                # AQ-018 P1-1 修复: 统一默认置信度口径——解析失败先置 0.50
+                # 再入 signals 列表/confidences 字典。
+                # 旧行为: 列表项保留 None, 且该 provider 不进 confidences →
+                # weighted.py 对缺失置信度实际按 0.7 加权, 与下行日志声称的
+                # "使用默认0.50" 不一致 (日志口径 ≠ 实际口径, 双模型融合下
+                # 直接扭曲融合权重)。修复后客户端路径 confidence 恒非 None,
+                # 默认口径统一为 0.50; weighted.py 的 0.7 回退仅对绕过客户端
+                # 直调策略的调用方保留 (生产无此路径)。
+                if confidence_normalized is None:
+                    confidence_normalized = 0.50
+                    logger.warning(f"[AI响应] {provider}: 置信度解析失败，使用默认0.50")
                 signals.append(
                     {
                         "provider": provider,
@@ -656,17 +667,12 @@ class AIClient:
                         "confidence": confidence_normalized,
                     }
                 )
-                if confidence_normalized is not None:
-                    confidences[provider] = confidence_normalized
+                confidences[provider] = confidence_normalized
                 conf_str = (
                     f"{confidence}% (归一化={confidence_normalized})"
                     if confidence is not None
                     else "N/A"
                 )
-                # 强制要求标准置信度：None 时使用默认 0.50 而非保留 None
-                if confidence_normalized is None:
-                    confidence_normalized = 0.50
-                    logger.warning(f"[AI响应] {provider}: 置信度解析失败，使用默认0.50")
                 logger.info(
                     f"[AI响应] {self._provider_label(provider)}: "
                     f"信号={signal}, 置信度={conf_str}"
@@ -1095,6 +1101,10 @@ class AIClient:
             "deepseek": 3000,
             # 2026-12-05: qwen38 → qwen_self_built (渠道化更名)
             "qwen_self_built": 8000,  # 2000→3000→8000 (2026-11 截断修复)
+            # AQ-018: deepseek-v41-flash-unbound 同为自建端点推理模型,
+            # 参照 qwen_self_built 取 8000 (思考链长度未知, 先同档观察
+            # max_tokens_truncated 指标; 可经 AI_MAX_TOKENS_DEEPSEEK_V41_FLASH 覆盖)
+            "deepseek_v41_flash": 8000,
         }
         value = defaults.get(resolve_provider(provider), 0)
         env_key = f"AI_MAX_TOKENS_{resolve_provider(provider).upper()}"
@@ -1124,6 +1134,10 @@ class AIClient:
             # 2026-12-03 ⑦: 90→45s (超时重试总预算 <= ~1.5min)
             # 2026-12-05: qwen38 → qwen_self_built (渠道化更名)
             "qwen_self_built": 45,
+            # AQ-018: 与 qwen_self_built 同端点同代理, 超时预算对齐 45s
+            # (重试总预算 <= ~1.5min, 15m 周期内可容纳; 可经
+            # AI_TIMEOUT_DEEPSEEK_V41_FLASH_SECONDS 覆盖)
+            "deepseek_v41_flash": 45,
         }
 
         # 2026-12-03 ⑦: 支持环境变量覆盖 (如 AI_TIMEOUT_QWEN_SELF_BUILT_SECONDS=30)

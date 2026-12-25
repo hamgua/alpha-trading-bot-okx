@@ -50,6 +50,16 @@ PROVIDERS = {
         # [AI请求]/[AI响应] 日志附带, 便于多环境/多模型对照归因
         "display_name": "QWEN_SELF_BUILT:qwen4-35b-a3b-fp8",
     },
+    # AQ-018: 同端点 (test-models.xxfcloud.com) 新增 DeepSeek-V4.1-Flash 部署,
+    # 模型名 deepseek-v41-flash-unbound, API key 与 qwen_self_built 共用
+    # (端点不变 → 密钥链复用 QWEN_SELF_BUILT_API_KEY/QWEN38_API_KEY,
+    # 见 config/models.py AIConfig.from_env 注释)。
+    # 用途: AI_MODE=fusion 下与 qwen_self_built 组成双模型融合决策。
+    "deepseek_v41_flash": {
+        "base_url": "https://test-models.xxfcloud.com/v1/chat/completions",
+        "model": "deepseek-v41-flash-unbound",
+        "display_name": "DEEPSEEK_V41_FLASH:deepseek-v41-flash-unbound",
+    },
 }
 
 
