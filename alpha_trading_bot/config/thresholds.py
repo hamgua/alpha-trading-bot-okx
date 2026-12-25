@@ -1035,3 +1035,27 @@ STANDARD_OPEN_ATR_GATE_ENABLED = (
 # 引用方:
 #   - core/decision_engine.py: _make_buy_decision
 BUY_DOWNTREND_BLOCK_TREND_STRENGTH = 0.40
+
+# ============================================================
+# AQ-017 A: 影子模式——确认趋势衰减语境反事实日志 (纯日志, 零交易影响)
+# ============================================================
+
+# AQ-017 A: 影子日志开关 (env SHADOW_TREND_DECAY_LOG, 默认启用)。
+# 目标: 量化"确认趋势衰减语境下惩罚栈压掉了多少本可放行的信号",
+# 为后续校准提供数据。开关只控制 [影子] 结构化日志行的产生与
+# 惩罚项扣减值的采集, 不改变任何信号/置信度/市场数据写入。
+# 引用方: ai/integrator.py process() 影子采集与日志段
+SHADOW_TREND_DECAY_LOG = os.getenv("SHADOW_TREND_DECAY_LOG", "true").lower() == "true"
+
+# AQ-017 A: candA 口径——"确认趋势衰减"语境的 24h 涨跌门槛 (%),
+# 与 HTF bullish + trend_direction up 联合判定 (策略研究校准报告 candA)。
+# 引用方: ai/integrator.py _emit_shadow_trend_decay_log
+SHADOW_CAND_A_MIN_CHANGE_PCT = float(os.getenv("SHADOW_CAND_A_MIN_CHANGE_PCT", "2.0"))
+
+# AQ-017 A: 影子日志 open/skip 预判使用的开仓置信度门禁。
+# 默认 0.65 与 TradingConfig.min_confidence_open 默认值同源对齐
+# (config/models.py), 仅用于影子行 action_if_released 预判,
+# 不参与任何真实门禁。
+# 引用方: ai/integrator.py _emit_shadow_trend_decay_log
+SHADOW_OPEN_GATE_CONFIDENCE = float(os.getenv("SHADOW_OPEN_GATE_CONFIDENCE", "0.65"))
+
