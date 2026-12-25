@@ -1059,3 +1059,16 @@ SHADOW_CAND_A_MIN_CHANGE_PCT = float(os.getenv("SHADOW_CAND_A_MIN_CHANGE_PCT", "
 # 引用方: ai/integrator.py _emit_shadow_trend_decay_log
 SHADOW_OPEN_GATE_CONFIDENCE = float(os.getenv("SHADOW_OPEN_GATE_CONFIDENCE", "0.65"))
 
+# ============================================================
+# AQ-017 B: prompt 趋势阶段判别段落 (env 开关, 默认关闭)
+# ============================================================
+
+# AQ-017 B: 阶段判别段落开关 (env PROMPT_PHASE_AWARE_ENABLED, 默认关闭)。
+# 开启后向模型提供距 24h 高点/日内峰值位置、回调深度、HTF 共振信息,
+# 要求对"峰值后延伸段"信号主动低置信/HOLD, 对"主升段回调"允许高置信;
+# 明确不含任何抬升置信度带/放宽标准的引导 (策略报告: 抬带=重新纳入
+# 亏损样本)。关闭时 build_prompt 输出与现版逐字节一致。
+# 引用方: ai/prompt_builder.py build()
+PROMPT_PHASE_AWARE_ENABLED = (
+    os.getenv("PROMPT_PHASE_AWARE_ENABLED", "false").lower() == "true"
+)
